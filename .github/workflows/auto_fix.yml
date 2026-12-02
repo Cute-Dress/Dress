@@ -2,7 +2,7 @@
 #
 # PR 评论 /auto-fix 触发 (仅维护者或 PR 作者).
 # 对变更图片: 去除全部 EXIF, 循环压缩至 <= 1 MiB, 再 push 回 PR 分支.
-# push 后由 check_file_size / check_exif 的 pull_request_target 自然重跑.
+# push 成功后显式请求 size / EXIF 补跑；dispatch 不产生 PR required check.
 #
 # 重要常量 / 行为:
 #   IMAGE_EXT   与 size/exif 对齐的图片后缀
@@ -20,11 +20,7 @@ on:
   issue_comment:
     types: [created]
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   auto-fix:
@@ -37,6 +33,18 @@ jobs:
        github.event.comment.author_association == 'COLLABORATOR' ||
        github.event.comment.user.login == github.event.issue.user.login)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: write
+    outputs:
+      push_reason: ${{ steps.push.outputs.reason }}
+      pushed_sha: ${{ steps.push.outputs.head_sha }}
+      previous_sha: ${{ steps.push.outputs.previous_sha }}
+      compress_outcome: ${{ steps.compress.outcome }}
+      push_outcome: ${{ steps.push.outcome }}
+      failed_list: ${{ steps.compress.outputs.failed_list }}
+      comment_id: ${{ steps.init.outputs.comment_id }}
     steps:
       - name: Acknowledge command and start processing
         id: init
@@ -86,14 +94,14 @@ jobs:
               repo: context.repo.repo,
               pull_number: context.issue.number,
             });
-            if (!pr.head.repo || !pr.head.repo.clone_url) {
-              core.setFailed("PR head repository is unavailable (fork deleted?); cannot push back.");
+            if (pr.state !== 'open' || !pr.head.repo?.clone_url) {
+              core.setFailed('PR is closed or its head repository is unavailable.');
               return;
             }
-            core.setOutput("head_ref", pr.head.ref);
-            core.setOutput("push_url", pr.head.repo.clone_url);
-            core.setOutput("allow_edits", String(pr.maintainer_can_modify));
-            core.info(`PR head: ${pr.head.repo.full_name}:${pr.head.ref} (allow edits: ${pr.maintainer_can_modify})`);
+            core.setOutput('head_ref', pr.head.ref);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('push_url', pr.head.repo.clone_url);
 
       - name: Install dependencies
         run: |
@@ -102,29 +110,32 @@ jobs:
 
       - name: Get list of changed image files
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_HEAD: ${{ steps.prhead.outputs.head_sha }}
+          PR_BASE_SHA: ${{ steps.prhead.outputs.base_sha }}
         run: |
-          # Snapshot HEAD before any local commits; used to fully revert on failure
-          echo "BASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-          gh pr diff ${{ github.event.issue.number }} --name-only \
-            | grep -iE '\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$' \
-            > "$RUNNER_TEMP/changed_images.txt" || true
-
-          if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then
-            echo "No images changed in this PR."
-            exit 0
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$EXPECTED_HEAD" ]; then
+            echo "::error::PR head changed during checkout; retry with the latest commit."
+            exit 1
           fi
+          echo "BASE_SHA=$head" >> "$GITHUB_ENV"
 
-          echo "Changed images to process:"
-          cat "$RUNNER_TEMP/changed_images.txt"
+          git diff --name-only --diff-filter=ACMR -z "$PR_BASE_SHA...$head" -- \
+            | grep -ziE '\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$' \
+            > "$RUNNER_TEMP/changed_images.txt" || {
+              status=("${PIPESTATUS[@]}")
+              if [ "${status[0]}" -ne 0 ] || [ "${status[1]}" -ne 1 ]; then exit 1; fi
+            }
 
       - name: Process Phase 1 - Remove EXIF Data
         run: |
           if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then exit 0; fi
 
           exif_files_changed=0
-          while IFS= read -r file; do
+          while IFS= read -r -d '' file; do
+            file="./$file"
+            # A Git symlink is not an image, including when its target exists.
+            if [ -L "$file" ]; then continue; fi
             if [ -f "$file" ]; then
               count=$(exiftool -EXIF:all -S -q -- "$file" 2>/dev/null | wc -l || echo 0)
               if [ "$count" -gt 0 ]; then
@@ -155,7 +166,10 @@ jobs:
             stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0
           }
 
-          while IFS= read -r file; do
+          while IFS= read -r -d '' file; do
+            file="./$file"
+            # A Git symlink is not an image, including when its target exists.
+            if [ -L "$file" ]; then continue; fi
             if [ ! -f "$file" ]; then continue; fi
 
             size=$(file_size "$file")
@@ -263,7 +277,11 @@ jobs:
           echo "$out"
 
           if [ "$rc" -eq 0 ]; then
-            echo "reason=pushed" >> "$GITHUB_OUTPUT"
+            {
+              echo "reason=pushed"
+              echo "head_sha=$(git rev-parse HEAD)"
+              echo "previous_sha=$BASE_SHA"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -277,49 +295,97 @@ jobs:
           esac
           exit "$rc"
 
-      # GITHUB_TOKEN 触发的 push 不会产生 synchronize 事件 (GitHub 的事件抑制规则),
-      # 所以 size / EXIF 检查不会像评论里说的那样自动重跑。
-      # workflow_dispatch 是该规则唯一的例外, 因此这里显式补跑两个检查。
-      - name: Re-run image checks
-        id: recheck
-        if: steps.push.outputs.reason == 'pushed'
-        continue-on-error: true
+  # A bot-triggered pull_request run can require approval. This separate job
+  # requests immediate feedback without granting Actions write to image processing.
+  recheck:
+    needs: auto-fix
+    if: ${{ !cancelled() && needs.auto-fix.outputs.push_reason == 'pushed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      pull-requests: read
+    outputs:
+      requests: ${{ steps.dispatch.outputs.requests }}
+    steps:
+      - name: Request image rechecks
+        id: dispatch
+        uses: actions/github-script@v8
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          head_sha=$(git rev-parse HEAD)
-
-          # 等 PR head 指向刚推送的提交, 否则检查侧的一致性校验会失败
-          for _ in $(seq 1 20); do
-            current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
-            [ "$current" = "$head_sha" ] && break
-            echo "waiting for PR head: expected $head_sha, current $current"
-            sleep 3
-          done
-          if [ "$current" != "$head_sha" ]; then
-            echo "::warning::PR head is $current, dispatching with $head_sha anyway"
-          fi
-
-          gh workflow run check_file_size.yml \
-            --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
-            -f pr_number="$PR_NUMBER" -f head_sha="$head_sha"
-          gh workflow run check_exif.yml \
-            --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
-            -f pr_number="$PR_NUMBER" -f head_sha="$head_sha"
-
-      - name: Report Completion
-        if: always()
-        uses: actions/github-script@v7
+          HEAD_SHA: ${{ needs.auto-fix.outputs.pushed_sha }}
+          PREVIOUS_SHA: ${{ needs.auto-fix.outputs.previous_sha }}
         with:
           script: |
-            const compressOutcome = "${{ steps.compress.outcome }}";
-            const pushOutcome = "${{ steps.push.outcome }}";
-            const pushReason = "${{ steps.push.outputs.reason }}";
-            const recheckOutcome = "${{ steps.recheck.outcome }}";
-            const failedList = `${{ steps.compress.outputs.failed_list }}`;
-            const commentId = `${{ steps.init.outputs.comment_id }}`;
+            const { owner, repo } = context.repo;
+            const pull_number = context.issue.number;
+            const { HEAD_SHA: head, PREVIOUS_SHA: previous } = process.env;
+            const ref = context.payload.repository.default_branch;
+            const workflows = ['check_file_size.yml', 'check_exif.yml'];
+            const requested = [];
+            core.setOutput('requests', '');
+
+            async function currentHead() {
+              const { data } = await github.rest.pulls.get({ owner, repo, pull_number });
+              if (data.state !== 'open') throw new Error('PR is no longer open.');
+              return data.head.sha;
+            }
+
+            if (![head, previous].every(sha => /^[a-f0-9]{40}$/.test(sha || '')) || head === previous) {
+              core.setFailed('Invalid pushed or previous commit.');
+              return;
+            }
+            try {
+              let current;
+              for (let attempt = 0; attempt < 20; attempt++) {
+                current = await currentHead();
+                if (current === head) break;
+                if (current !== previous) throw new Error('PR head has moved to a different commit.');
+                if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 3000));
+              }
+              if (current !== head) throw new Error('Timed out waiting for the PR head.');
+
+              for (const workflow_id of workflows) {
+                if (await currentHead() !== head) throw new Error('PR head moved before dispatch.');
+                try {
+                  await github.rest.actions.createWorkflowDispatch({
+                    owner, repo, workflow_id, ref,
+                    inputs: { pr_number: String(pull_number), head_sha: head },
+                  });
+                  requested.push(workflow_id);
+                  core.setOutput('requests', requested.join(', '));
+                } catch (error) {
+                  core.warning(`${workflow_id}: dispatch request failed (${error.status || 'unknown status'}).`);
+                }
+              }
+            } catch (error) {
+              core.warning(`Stopped requesting rechecks: ${error.message}`);
+            }
+            if (requested.length !== workflows.length) core.setFailed('Not all image rechecks were requested.');
+
+  report:
+    needs: [auto-fix, recheck]
+    if: ${{ always() && !cancelled() && needs.auto-fix.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report Completion
+        uses: actions/github-script@v8
+        env:
+          COMPRESS_OUTCOME: ${{ needs.auto-fix.outputs.compress_outcome }}
+          PUSH_OUTCOME: ${{ needs.auto-fix.outputs.push_outcome }}
+          PUSH_REASON: ${{ needs.auto-fix.outputs.push_reason }}
+          REQUESTS: ${{ needs.recheck.outputs.requests }}
+          FAILED_LIST: ${{ needs.auto-fix.outputs.failed_list }}
+          COMMENT_ID: ${{ needs.auto-fix.outputs.comment_id }}
+        with:
+          script: |
+            const compressOutcome = process.env.COMPRESS_OUTCOME;
+            const pushOutcome = process.env.PUSH_OUTCOME;
+            const pushReason = process.env.PUSH_REASON;
+            const requests = (process.env.REQUESTS || '').split(', ').filter(Boolean);
+            const failedList = process.env.FAILED_LIST || '';
+            const commentId = Number(process.env.COMMENT_ID);
 
             let message = "";
             if (compressOutcome === 'failure' && failedList.trim().length > 0) {
@@ -336,11 +402,9 @@ jobs:
             } else if (pushReason === 'push_denied') {
               message = `**自动修复失败: 无权推送回 PR 分支 (Auto-fix failed: cannot push back).**
 
-            该 PR 的分支位于他人 fork, 且未开启 "Allow edits by maintainers", 工作流 token 没有推送权限.
-            请 PR 作者在 PR 页面勾选 "Allow edits by maintainers" 后重新评论 \`/auto-fix\`, 或自行在本地压缩图片后推送.
+            工作流 token 无法推送到此 PR 分支。请在本地处理图片并推送。
 
-            This PR's head branch lives in a fork without "Allow edits and access to secrets by maintainers", so the workflow cannot push to it.
-            Enable that option on this PR and comment \`/auto-fix\` again, or compress the images locally and push by yourself.`;
+            The workflow token cannot push to this PR branch. Please fix the images locally and push the changes.`;
             } else if (pushReason === 'push_rejected') {
               message = `**自动修复失败: 推送被拒绝 (Auto-fix failed: push rejected).**
 
@@ -350,15 +414,17 @@ jobs:
             } else if (compressOutcome !== 'success' || pushOutcome !== 'success') {
               message = "**自动修复失败 (Auto-fix failed).**\n请查看 [Actions Log](" + context.serverUrl + "/" + context.repo.owner + "/" + context.repo.repo + "/actions/runs/" + context.runId + ") 获取详情。(Please check the Actions Log for details.)";
             } else {
-              const recheckNote = recheckOutcome === 'success'
-                ? "\n已重新触发 size / EXIF 检查。(size / EXIF checks have been re-dispatched.)"
-                : recheckOutcome === 'skipped'
-                  ? "\n本次无文件改动, 未触发检查重跑。(No changes were needed, so the checks were not re-dispatched.)"
-                  : "\n图片已修复并推送, 但检查重跑触发失败, 请手动重跑 size / EXIF 检查。(Changes were pushed, but re-dispatching the size / EXIF checks failed; please re-run them manually.)";
+              const recheckNote = pushReason === 'no_changes'
+                ? "\n本次无文件改动，未请求补跑。(No changes were needed; no rechecks requested.)"
+                : requests.length === 2
+                  ? "\n已请求补跑 size / EXIF 检查；结果请查看 Actions。(Both rechecks requested; see Actions for results.)"
+                  : requests.length === 1
+                    ? `\n仅成功请求补跑 ${requests[0]}。(Only this recheck was requested successfully.)`
+                    : "\n图片已推送，但未能请求补跑；请查看 Actions 日志。(Changes pushed, but no rechecks were requested; see Actions for details.)";
               message = "**自动修复成功 (Auto-fix completed successfully)!**\n已去除全部 EXIF (如有) 并压缩超限图片 (如有)." + recheckNote;
             }
 
-            if (commentId && commentId !== "undefined" && commentId !== "") {
+            if (Number.isSafeInteger(commentId) && commentId > 0) {
               await github.rest.issues.updateComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,

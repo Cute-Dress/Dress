@@ -1,27 +1,11 @@
-# Check File Size
-#
-# 仅在 PR 为图片提交时检查变更图片是否均 <= 1 MiB
-#
-# 检查 pr-type (PR body 中的 <!-- pr-type: xxx -->):
-#   - images (或缺省无标签) -> 执行检查
-#   - ci_wf / docs / others  -> 跳过, 不 fail
-# 无变更图片时跳过, 不 fail (无图提醒交给 check_pr_content)
-#
-# 脚本内重要常量:
-#   MAX_SIZE         1024 * 1024 (1 MiB)
-#   IMAGE_EXT        认定的图片后缀; 只对这些文件查大小
-#   ACTIVE_STATUSES  只检查 added / modified / renamed / copied
-#   PR_TYPE_RE       解析 pr-type 标签
-#
+# Keep the script inline: no checkout of PR code or dependency on a new base-branch helper.
 name: Check File Size
-
-run-name: "Check File Size · PR #${{ inputs.pr_number || github.event.pull_request.number }}"
+run-name: "Check File Size · PR #${{ github.event.pull_request.number || inputs.pr_number }}"
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-  # auto-fix 用 GITHUB_TOKEN push 后不会产生 synchronize 事件,
-  # 由 auto_fix.yml 的 "Re-run image checks" 步骤通过 workflow_dispatch 补跑.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  # Explicit recheck after auto-fix pushes; not a check on the PR merge ref.
   workflow_dispatch:
     inputs:
       pr_number:
@@ -35,126 +19,172 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
+
+concurrency:
+  group: size-${{ github.event_name }}-pr-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
 
 jobs:
   check-size:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check file sizes
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
-            const MAX_SIZE = 1024 * 1024; // 1 MiB
+            const { owner, repo } = context.repo;
+            const SHA = /^[a-f0-9]{40}$/i;
+            const PAGE_SIZE = 100;
+            const MAX_FILES = 3000; // pulls.listFiles hard limit
+            const request = { timeout: 15000 };
             const IMAGE_EXT = /\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$/i;
-            const ACTIVE_STATUSES = new Set(['added', 'modified', 'renamed', 'copied']);
-            const PR_TYPE_RE = /<!--\s*pr-type:\s*(\S+)\s*-->/;
+            const ACTIVE = new Set(['added', 'modified', 'renamed', 'copied']);
+            const isImage = f => ACTIVE.has(f.status) && IMAGE_EXT.test(f.filename);
+            const getType = body => (body || '').match(/<!--\s*pr-type:\s*(\S+)\s*-->/)?.[1];
 
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            let pr = context.payload.pull_request;
-            if (!pr) {
-              // workflow_dispatch: 由 auto-fix 在推送后补跑
-              const dispatchedPr = Number('${{ inputs.pr_number }}');
-              const expectedHead = '${{ inputs.head_sha }}';
-              if (!Number.isInteger(dispatchedPr) || dispatchedPr <= 0 || !expectedHead) {
-                core.setFailed('Missing workflow_dispatch inputs (pr_number, head_sha).');
-                return;
+            class Incomplete extends Error {}
+            function validateSnapshot(pr, expectedHead) {
+              if (pr?.state !== 'open' || !SHA.test(pr?.head?.sha || '') ||
+                  pr.head.sha.toLowerCase() !== expectedHead.toLowerCase() ||
+                  !SHA.test(pr?.base?.sha || '')) {
+                throw new Incomplete('The open PR no longer matches the requested head, or its refs are unavailable.');
               }
-              const { data } = await github.rest.pulls.get({ owner, repo, pull_number: dispatchedPr });
-              if (data.state !== 'open' || data.head.sha !== expectedHead) {
-                core.setFailed(`PR #${dispatchedPr} head no longer matches ${expectedHead}.`);
-                return;
+            }
+
+            async function listFiles(params, before, expectedHead) {
+              const count = before.changed_files;
+              if (!Number.isSafeInteger(count) || count < 0 || count > MAX_FILES) {
+                throw new Incomplete('Invalid or unsupported changed_files (GitHub limits the list to 3,000 files).');
               }
-              pr = data;
-            }
-
-            const prNumber = pr.number;
-            const typeMatch = (pr.body || '').match(PR_TYPE_RE);
-            const prType = typeMatch ? typeMatch[1] : 'images';
-
-            if (prType !== 'images') {
-              core.info(`pr-type is "${prType}", skip file size check.`);
-              return;
-            }
-
-            let files = [];
-            let page = 1;
-            while (true) {
-              const compare = await github.rest.repos.compareCommitsWithBasehead({
-                owner,
-                repo,
-                basehead: `${pr.base.sha}...${pr.head.sha}`,
-                per_page: 100,
-                page,
-              });
-
-              const pageFiles = compare.data.files || [];
-              if (pageFiles.length === 0) break;
-
-              files.push(...pageFiles);
-              if (pageFiles.length < 100) break;
-              page++;
-            }
-
-            const images = files.filter(file =>
-              ACTIVE_STATUSES.has(file.status) && IMAGE_EXT.test(file.filename)
-            );
-            if (images.length === 0) {
-              core.info('No changed images found, skip file size check.');
-              return;
-            }
-
-            const oversized = [];
-            for (const file of images) {
-              try {
-                const encodedPath = file.filename
-                  .replace(/%/g, '%25')
-                  .replace(/#/g, '%23')
-                  .replace(/\?/g, '%3F');
-
-                const content = await github.rest.repos.getContent({
-                  owner: pr.head.repo.owner.login,
-                  repo: pr.head.repo.name,
-                  path: encodedPath,
-                  ref: pr.head.sha,
-                });
-
-                const size = content.data.size;
-                if (size > MAX_SIZE) {
-                  oversized.push(`- ${file.filename} (${size} bytes)`);
+              const files = [];
+              const seen = new Set();
+              // Check a final short page, except at the API's hard limit.
+              for (let page = 1; page <= MAX_FILES / PAGE_SIZE; page++) {
+                const { data } = await github.rest.pulls.listFiles({ ...params, per_page: PAGE_SIZE, page });
+                const expected = Math.min(PAGE_SIZE, count - files.length);
+                if (!Array.isArray(data) || data.length !== expected) {
+                  throw new Incomplete('The changed-file list does not match changed_files.');
                 }
-              } catch (error) {
-                core.warning(`Skip file ${file.filename}: ${error.message}`);
+                for (const file of data) {
+                  if (typeof file?.filename !== 'string' || !file.filename ||
+                      typeof file.status !== 'string' || seen.has(file.filename)) {
+                    throw new Incomplete('The changed-file list contains invalid or duplicate entries.');
+                  }
+                  seen.add(file.filename);
+                  files.push(file);
+                }
+                if (data.length < PAGE_SIZE) break;
+              }
+              const { data: after } = await github.rest.pulls.get(params);
+              validateSnapshot(after, expectedHead);
+              if (files.length !== count || after.changed_files !== count ||
+                  after.head.sha !== before.head.sha || after.base.sha !== before.base.sha ||
+                  after.body !== before.body) {
+                throw new Incomplete('The PR changed while its files were being listed.');
+              }
+              return files;
+            }
+
+            // Render untrusted paths/text literally, never as Markdown or workflow commands.
+            function addItems(title, items) {
+              core.summary.addHeading(title, 3);
+              if (!items.length) return;
+              const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+              core.summary.addRaw(`<pre>${items.slice(0, 40).map(item => escape(item.slice(0, 800))).join('\n')}</pre>`, true);
+              if (items.length > 40) core.summary.addRaw(`… and ${items.length - 40} more.`, true);
+            }
+
+            async function getImageAtHead(pr, file) {
+              const headRepo = pr.head.repo;
+              const segments = file.filename.split('/');
+              if (!headRepo?.owner?.login || !headRepo.name || !SHA.test(file.sha || '') ||
+                  segments.some(s => !s || s === '.' || s === '..')) {
+                throw new Incomplete('Image location or blob SHA is unavailable.');
+              }
+              // Use a fixed API route and encode each path segment once (not the '/' separators).
+              // Do not follow PR-provided raw_url/download_url values.
+              const encodedPath = segments.map(encodeURIComponent).join('/');
+              const { data } = await github.request(`GET /repos/{owner}/{repo}/contents/${encodedPath}`, {
+                owner: headRepo.owner.login,
+                repo: headRepo.name,
+                ref: pr.head.sha,
+                // The object media type still returns metadata for files over 1 MiB.
+                headers: { accept: 'application/vnd.github.object+json' },
+                request,
+              });
+              if (data?.type !== 'file' || data.submodule_git_url || data.sha !== file.sha ||
+                  !Number.isSafeInteger(data.size) || data.size < 0) {
+                throw new Incomplete('The head path did not resolve to the expected file.');
+              }
+              return data;
+            }
+
+            async function run() {
+              let prNumber;
+              let expectedHead;
+              if (context.eventName === 'workflow_dispatch') {
+                const { pr_number: rawNumber, head_sha: rawHead } = context.payload.inputs || {};
+                if (!((typeof rawNumber === 'string' && /^[1-9][0-9]*$/.test(rawNumber)) ||
+                      typeof rawNumber === 'number') || !Number.isSafeInteger(Number(rawNumber)) ||
+                    Number(rawNumber) <= 0 || typeof rawHead !== 'string' || !SHA.test(rawHead)) {
+                  throw new Incomplete('Invalid workflow_dispatch inputs: use a positive PR number and a 40-hex head SHA.');
+                }
+                prNumber = Number(rawNumber);
+                expectedHead = rawHead;
+              } else if (context.eventName === 'pull_request') {
+                prNumber = context.payload.pull_request?.number;
+                expectedHead = context.payload.pull_request?.head?.sha;
+              }
+              if (!Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+                  typeof expectedHead !== 'string' || !SHA.test(expectedHead)) {
+                throw new Incomplete('Missing or invalid pull_request snapshot.');
+              }
+              const params = { owner, repo, pull_number: prNumber, request };
+              const { data: pr } = await github.rest.pulls.get(params);
+              validateSnapshot(pr, expectedHead);
+              const eventBase = context.eventName === 'pull_request' && context.payload.pull_request?.base?.sha;
+              if (eventBase && eventBase !== pr.base.sha) {
+                throw new Incomplete('The PR base changed after the triggering event.');
+              }
+              if ((getType(pr.body) || 'images') !== 'images') {
+                core.info('Non-image PR type; skipping image check.');
+                return;
+              }
+              const images = (await listFiles(params, pr, expectedHead)).filter(isImage);
+              if (!images.length) {
+                core.info('No changed images; skipping image check.');
+                return;
+              }
+              const failed = [];
+              const incomplete = [];
+              for (const image of images) {
+                try {
+                  const { size } = await getImageAtHead(pr, image);
+                  if (size > 1024 * 1024) failed.push(`${JSON.stringify(image.filename)} (${size} bytes)`);
+                } catch {
+                  incomplete.push(JSON.stringify(image.filename));
+                }
+              }
+              if (failed.length || incomplete.length) {
+                core.setFailed(incomplete.length ? 'File size check incomplete; see the job summary.' : 'File size check failed.');
+                if (failed.length) {
+                  addItems('图片超过 1 MiB / Images over 1 MiB', failed);
+                  core.summary.addRaw('Compress these files and resubmit, or use `/auto-fix` (also strips all EXIF).', true);
+                }
+                if (incomplete.length) addItems('无法读取大小 / Could not verify image sizes', incomplete);
+                await core.summary.write();
+              } else {
+                core.info('All changed images are at most 1 MiB.');
               }
             }
 
-            if (oversized.length > 0) {
-              const body = [
-                '我们注意到以下文件的大小超过了 1 MiB, 请在压缩后再次提交 Pull Request:',
-                'We have noted that the following files exceed 1 MiB in size. Please resubmit your pull request after compressing them:',
-                '',
-                ...oversized,
-                '',
-                '---',
-                '',
-                '温馨提示: 您可以直接使用 `/auto-fix` 命令来自动修复这些文件。',
-                'Warm reminder: You can use the `/auto-fix` command to automatically fix these files.',
-                '',
-                '该命令会将图片压缩到 1 MiB 内, 并且去除**所有的 EXIF**信息, 若您不希望文件被改动, 请自行处理后重新提交 PR',
-                'This command will compress images to under 1 MiB and strip all EXIF metadata.',
-                'If you do not want your files modified, please fix them yourself and push again.',
-              ].join('\n');
-
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: prNumber,
-                body,
-              });
-
-              core.setFailed('File size check failed');
-            } else {
-              core.info('All changed images are under 1 MiB.');
+            try {
+              await run();
+            } catch (error) {
+              core.setFailed('Check incomplete; see the job summary.');
+              addItems('Check incomplete / 检查未完成', [error instanceof Incomplete
+                ? error.message : 'A GitHub API or runner operation failed. Please retry.']);
+              await core.summary.write();
             }

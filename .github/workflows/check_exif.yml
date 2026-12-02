@@ -1,28 +1,11 @@
-# Check Image EXIF Data
-#
-# 仅在 PR 为图片提交时检查变更图片是否含高敏感 EXIF (GPS / 地址 / 联系方式).
-# 普通摄影参数 (光圈, 快门等) 不拦截.
-#
-# 检查 pr-type (PR body 中的 <!-- pr-type: xxx -->):
-#   - images (或缺省无标签) -> 执行检查
-#   - ci_wf / docs / others  -> 跳过, 不 fail
-# 无变更图片时跳过, 不 fail (无图提醒交给 check_pr_content)
-#
-# 脚本内重要常量:
-#   IMAGE_EXT        认定的图片后缀; 只检查这些文件
-#   ACTIVE_STATUSES  只检查 added / modified / renamed / copied
-#   PR_TYPE_RE       解析 pr-type 标签
-#   HIGH_SENS_ARGS   exiftool 高敏感字段列表
-#
+# Keep the script inline: no checkout of PR code or dependency on a new base-branch helper.
 name: Check Image EXIF Data
-
-run-name: "Check Image EXIF Data · PR #${{ inputs.pr_number || github.event.pull_request.number }}"
+run-name: "Check Image EXIF Data · PR #${{ github.event.pull_request.number || inputs.pr_number }}"
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-  # auto-fix 用 GITHUB_TOKEN push 后不会产生 synchronize 事件,
-  # 由 auto_fix.yml 的 "Re-run image checks" 步骤通过 workflow_dispatch 补跑.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  # Explicit recheck after auto-fix pushes; not a check on the PR merge ref.
   workflow_dispatch:
     inputs:
       pr_number:
@@ -36,38 +19,120 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
 
 concurrency:
-  # dispatch 时没有 pull_request 上下文, 必须回落到 inputs.pr_number,
-  # 否则 group 会退化成 "exif-pr-" 让所有 PR 互相 cancel.
-  group: exif-pr-${{ inputs.pr_number || github.event.pull_request.number }}
+  group: exif-${{ github.event_name }}-pr-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
   check-exif:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Install exiftool
+      - name: Install ExifTool
         run: |
-          command -v exiftool && exit 0
-          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl \
-            || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libimage-exiftool-perl)
+          test -x /usr/bin/exiftool || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libimage-exiftool-perl
+          }
 
       - name: Check EXIF in changed images
         uses: actions/github-script@v8
         with:
           script: |
-            const { execSync } = require('child_process');
-            const fs = require('fs');
-            const path = require('path');
-            const os = require('os');
-
+            const { owner, repo } = context.repo;
+            const SHA = /^[a-f0-9]{40}$/i;
+            const PAGE_SIZE = 100;
+            const MAX_FILES = 3000; // pulls.listFiles hard limit
+            const request = { timeout: 15000 };
             const IMAGE_EXT = /\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$/i;
-            const ACTIVE_STATUSES = new Set(['added', 'modified', 'renamed', 'copied']);
-            const PR_TYPE_RE = /<!--\s*pr-type:\s*(\S+)\s*-->/;
-            // GPS / IPTC address / XMP location & contact
+            const ACTIVE = new Set(['added', 'modified', 'renamed', 'copied']);
+            const isImage = f => ACTIVE.has(f.status) && IMAGE_EXT.test(f.filename);
+            const getType = body => (body || '').match(/<!--\s*pr-type:\s*(\S+)\s*-->/)?.[1];
+
+            class Incomplete extends Error {}
+            function validateSnapshot(pr, expectedHead) {
+              if (pr?.state !== 'open' || !SHA.test(pr?.head?.sha || '') ||
+                  pr.head.sha.toLowerCase() !== expectedHead.toLowerCase() ||
+                  !SHA.test(pr?.base?.sha || '')) {
+                throw new Incomplete('The open PR no longer matches the requested head, or its refs are unavailable.');
+              }
+            }
+
+            async function listFiles(params, before, expectedHead) {
+              const count = before.changed_files;
+              if (!Number.isSafeInteger(count) || count < 0 || count > MAX_FILES) {
+                throw new Incomplete('Invalid or unsupported changed_files (GitHub limits the list to 3,000 files).');
+              }
+              const files = [];
+              const seen = new Set();
+              // Check a final short page, except at the API's hard limit.
+              for (let page = 1; page <= MAX_FILES / PAGE_SIZE; page++) {
+                const { data } = await github.rest.pulls.listFiles({ ...params, per_page: PAGE_SIZE, page });
+                const expected = Math.min(PAGE_SIZE, count - files.length);
+                if (!Array.isArray(data) || data.length !== expected) {
+                  throw new Incomplete('The changed-file list does not match changed_files.');
+                }
+                for (const file of data) {
+                  if (typeof file?.filename !== 'string' || !file.filename ||
+                      typeof file.status !== 'string' || seen.has(file.filename)) {
+                    throw new Incomplete('The changed-file list contains invalid or duplicate entries.');
+                  }
+                  seen.add(file.filename);
+                  files.push(file);
+                }
+                if (data.length < PAGE_SIZE) break;
+              }
+              const { data: after } = await github.rest.pulls.get(params);
+              validateSnapshot(after, expectedHead);
+              if (files.length !== count || after.changed_files !== count ||
+                  after.head.sha !== before.head.sha || after.base.sha !== before.base.sha ||
+                  after.body !== before.body) {
+                throw new Incomplete('The PR changed while its files were being listed.');
+              }
+              return files;
+            }
+
+            // Render untrusted paths/text literally, never as Markdown or workflow commands.
+            function addItems(title, items) {
+              core.summary.addHeading(title, 3);
+              if (!items.length) return;
+              const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+              core.summary.addRaw(`<pre>${items.slice(0, 40).map(item => escape(item.slice(0, 800))).join('\n')}</pre>`, true);
+              if (items.length > 40) core.summary.addRaw(`… and ${items.length - 40} more.`, true);
+            }
+
+            async function getImageAtHead(pr, file) {
+              const headRepo = pr.head.repo;
+              const segments = file.filename.split('/');
+              if (!headRepo?.owner?.login || !headRepo.name || !SHA.test(file.sha || '') ||
+                  segments.some(s => !s || s === '.' || s === '..')) {
+                throw new Incomplete('Image location or blob SHA is unavailable.');
+              }
+              // Use a fixed API route and encode each path segment once (not the '/' separators).
+              // Do not follow PR-provided raw_url/download_url values.
+              const encodedPath = segments.map(encodeURIComponent).join('/');
+              const { data } = await github.request(`GET /repos/{owner}/{repo}/contents/${encodedPath}`, {
+                owner: headRepo.owner.login,
+                repo: headRepo.name,
+                ref: pr.head.sha,
+                // The object media type still returns metadata for files over 1 MiB.
+                headers: { accept: 'application/vnd.github.object+json' },
+                request,
+              });
+              if (data?.type !== 'file' || data.submodule_git_url || data.sha !== file.sha ||
+                  !Number.isSafeInteger(data.size) || data.size < 0) {
+                throw new Incomplete('The head path did not resolve to the expected file.');
+              }
+              return data;
+            }
+
+            const { execFile } = require('node:child_process');
+            const fs = require('node:fs/promises');
+            const path = require('node:path');
+            const os = require('node:os');
+            const runExiftool = require('node:util').promisify(execFile);
             const HIGH_SENS_ARGS = [
               '-GPS:GPSLatitude', '-GPS:GPSLongitude', '-GPS:GPSAltitude',
               '-GPS:GPSDateStamp', '-GPS:GPSTimeStamp',
@@ -80,140 +145,118 @@ jobs:
               '-XMP-iptcCore:CreatorPostalCode',
             ];
 
-            const { owner, repo } = context.repo;
-            let pr = context.payload.pull_request;
-            if (!pr) {
-              // workflow_dispatch: 由 auto-fix 在推送后补跑
-              const dispatchedPr = Number('${{ inputs.pr_number }}');
-              const expectedHead = '${{ inputs.head_sha }}';
-              if (!Number.isInteger(dispatchedPr) || dispatchedPr <= 0 || !expectedHead) {
-                core.setFailed('Missing workflow_dispatch inputs (pr_number, head_sha).');
-                return;
+            async function downloadImage(pr, file) {
+              const content = await getImageAtHead(pr, file);
+              let blob = content;
+              if (content.encoding === 'none') {
+                // Contents omits inline data over 1 MiB; fetch the exact blob verified above.
+                ({ data: blob } = await github.rest.git.getBlob({
+                  owner: pr.head.repo.owner.login, repo: pr.head.repo.name, file_sha: content.sha, request,
+                }));
               }
-              const { data } = await github.rest.pulls.get({ owner, repo, pull_number: dispatchedPr });
-              if (data.state !== 'open' || data.head.sha !== expectedHead) {
-                core.setFailed(`PR #${dispatchedPr} head no longer matches ${expectedHead}.`);
-                return;
+              if (blob?.sha !== content.sha || blob.size !== content.size ||
+                  blob.encoding !== 'base64' || typeof blob.content !== 'string') {
+                throw new Incomplete('Unexpected image blob response.');
               }
-              pr = data;
+              const encoded = blob.content.replace(/\s/g, '');
+              const bytes = Buffer.from(encoded, 'base64');
+              if (!bytes.length || bytes.length !== content.size || bytes.toString('base64') !== encoded) {
+                throw new Incomplete('Image download was empty, truncated, or invalid.');
+              }
+              return bytes;
             }
 
-            const prNumber = pr.number;
-            const typeMatch = (pr.body || '').match(PR_TYPE_RE);
-            const prType = typeMatch ? typeMatch[1] : 'images';
-
-            if (prType !== 'images') {
-              core.info(`pr-type is "${prType}", skip EXIF check.`);
-              return;
+            async function hasSensitiveExif(localFile) {
+              // Avoid shell interpretation and do not pass job credentials to the parser.
+              const { stdout, stderr } = await runExiftool('/usr/bin/exiftool', [
+                '-config', '', '-j', '-G1', '-FileType', '-MIMEType', '-Warning', '-Error',
+                ...HIGH_SENS_ARGS, '--', localFile,
+              ], { encoding: 'utf8', timeout: 10000, maxBuffer: 512 * 1024, env: { PATH: '/usr/bin:/bin' } });
+              const result = JSON.parse(stdout);
+              const tags = result?.[0];
+              if (stderr.trim() || !Array.isArray(result) || result.length !== 1 ||
+                  tags?.SourceFile !== localFile.split(path.sep).join('/') || !tags['File:FileType'] ||
+                  !/^image\//.test(tags['File:MIMEType'] || '') ||
+                  Object.keys(tags).some(key => /(?:^|:)(?:Error|Warning)$/i.test(key))) {
+                throw new Incomplete('ExifTool could not reliably parse this image.');
+              }
+              const populated = value => Array.isArray(value) ? value.some(populated) :
+                value !== null && !/^(?:undef|00:00:00)?$/.test(String(value).trim());
+              const controls = new Set(['SourceFile', 'File:FileType', 'File:MIMEType']);
+              return Object.entries(tags).some(([key, value]) => !controls.has(key) && populated(value));
             }
 
-            // compareCommitsWithBasehead (base...head), not pulls.listFiles:
-            // listFiles diffs against merge-base and can list hundreds of unrelated
-            // files when a fork is far behind (e.g. after "Update branch").
-            const changedImages = [];
-            let comparePage = 1;
-            while (true) {
-              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
-                owner,
-                repo,
-                basehead: `${pr.base.sha}...${pr.head.sha}`,
-                per_page: 100,
-                page: comparePage,
-              });
-              for (const f of (cmp.files || [])) {
-                if (ACTIVE_STATUSES.has(f.status) && IMAGE_EXT.test(f.filename)) {
-                  changedImages.push(f.filename);
+            async function run() {
+              let prNumber;
+              let expectedHead;
+              if (context.eventName === 'workflow_dispatch') {
+                const { pr_number: rawNumber, head_sha: rawHead } = context.payload.inputs || {};
+                if (!((typeof rawNumber === 'string' && /^[1-9][0-9]*$/.test(rawNumber)) ||
+                      typeof rawNumber === 'number') || !Number.isSafeInteger(Number(rawNumber)) ||
+                    Number(rawNumber) <= 0 || typeof rawHead !== 'string' || !SHA.test(rawHead)) {
+                  throw new Incomplete('Invalid workflow_dispatch inputs: use a positive PR number and a 40-hex head SHA.');
                 }
+                prNumber = Number(rawNumber);
+                expectedHead = rawHead;
+              } else if (context.eventName === 'pull_request') {
+                prNumber = context.payload.pull_request?.number;
+                expectedHead = context.payload.pull_request?.head?.sha;
               }
-              if (!cmp.files || cmp.files.length < 100) break;
-              comparePage++;
-            }
-
-            if (changedImages.length === 0) {
-              core.info('No changed images found, skip EXIF check.');
-              return;
-            }
-            core.info(`Checking ${changedImages.length} image(s) for high-sensitivity EXIF.`);
-
-            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'exif-'));
-            const exifFiles = [];
-
-            for (const file of changedImages) {
-              const tmpFile = path.join(tmp, file.replace(/[\\/]/g, '__'));
+              if (!Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+                  typeof expectedHead !== 'string' || !SHA.test(expectedHead)) {
+                throw new Incomplete('Missing or invalid pull_request snapshot.');
+              }
+              const params = { owner, repo, pull_number: prNumber, request };
+              const { data: pr } = await github.rest.pulls.get(params);
+              validateSnapshot(pr, expectedHead);
+              const eventBase = context.eventName === 'pull_request' && context.payload.pull_request?.base?.sha;
+              if (eventBase && eventBase !== pr.base.sha) {
+                throw new Incomplete('The PR base changed after the triggering event.');
+              }
+              if ((getType(pr.body) || 'images') !== 'images') {
+                core.info('Non-image PR type; skipping image check.');
+                return;
+              }
+              const images = (await listFiles(params, pr, expectedHead)).filter(isImage);
+              if (!images.length) {
+                core.info('No changed images; skipping image check.');
+                return;
+              }
+              const failed = [];
+              const incomplete = [];
+              const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pr-exif-'));
+              const localFile = path.join(tempDir, 'image'); // Never derive a local name from a PR path.
               try {
-                // '#' must be percent-encoded or GitHub treats it as a URL fragment.
-                const apiPath = file.replace(/#/g, '%23');
-                const { data } = await github.rest.repos.getContent({
-                  owner: pr.head.repo.owner.login,
-                  repo: pr.head.repo.name,
-                  path: apiPath,
-                  ref: pr.head.sha,
-                });
-
-                let raw;
-                if (!Array.isArray(data) && data.content) {
-                  raw = Buffer.from(data.content, 'base64');
-                } else if (!Array.isArray(data) && data.download_url) {
-                  const resp = await fetch(data.download_url);
-                  if (!resp.ok) throw new Error(`Download ${resp.status}`);
-                  raw = Buffer.from(await resp.arrayBuffer());
-                } else {
-                  throw new Error('Cannot fetch file content');
+                for (const image of images) {
+                  try {
+                    await fs.writeFile(localFile, await downloadImage(pr, image), { mode: 0o600 });
+                    if (await hasSensitiveExif(localFile)) failed.push(JSON.stringify(image.filename));
+                  } catch {
+                    // API/ExifTool exceptions can contain raw file data/metadata; never log them.
+                    incomplete.push(JSON.stringify(image.filename));
+                  }
                 }
-
-                fs.writeFileSync(tmpFile, raw);
-                const safeFile = tmpFile.replace(/'/g, "'\\\\'");
-                // Drop empty/undef/all-zero placeholders (e.g. GPS IFD with no coords).
-                const count = parseInt(execSync(
-                  `exiftool ${HIGH_SENS_ARGS.join(' ')} -S -q -- '${safeFile}' 2>/dev/null | grep -Ev ': *(undef|00:00:00)?$' | wc -l`,
-                  { encoding: 'utf-8', timeout: 10000 }
-                ).trim(), 10) || 0;
-
-                if (count > 0) {
-                  exifFiles.push(file);
-                  core.info(`Sensitive EXIF found: ${file} (${count} tags)`);
-                }
-              } catch (e) {
-                core.warning(`Skipping ${file}: ${e.message}`);
               } finally {
-                try { fs.unlinkSync(tmpFile); } catch {}
+                await fs.rm(tempDir, { recursive: true, force: true });
+              }
+              if (failed.length || incomplete.length) {
+                core.setFailed(incomplete.length ? 'EXIF check incomplete; see the job summary.' : 'High-sensitivity EXIF data detected.');
+                if (failed.length) {
+                  addItems('高敏感 EXIF / High-sensitivity EXIF', failed);
+                  core.summary.addRaw('Remove GPS / address / contact tags and resubmit. Ordinary photo settings can stay. /auto-fix strips all EXIF and compresses images.', true);
+                }
+                if (incomplete.length) addItems('无法检查 / Could not download or parse images', incomplete);
+                await core.summary.write();
+              } else {
+                core.info('No high-sensitivity EXIF data found.');
               }
             }
-            try { fs.rmdirSync(tmp); } catch {}
 
-            if (exifFiles.length) {
-              const fileList = exifFiles.map(f => `- ${f}`).join('\n');
-              const body = [
-                '我们检测到以下文件包含**高敏感 EXIF 信息**(如 GPS 坐标, 地址或联系方式), 请移除后再次提交:',
-                'We detected **high-sensitivity EXIF data** (e.g. GPS coordinates, address, or contact fields) in the following files. Please remove them and resubmit:',
-                '',
-                fileList,
-                '',
-                '**仅高敏感字段 (GPS / 地址 / 联系方式) 需要移除, 普通摄影参数 (光圈, 快门等) 无需处理.**',
-                '**Only high-sensitivity fields (GPS / address / contact info) need to be removed. Regular photography parameters (aperture, shutter speed, etc.) are fine to keep.**',
-                '',
-                `[EXIF 说明 / EXIF Guide](https://github.com/${owner}/${repo}/blob/master/EXIF.md) · [CONTRIBUTING.md](https://github.com/${owner}/${repo}/blob/master/CONTRIBUTING.md)`,
-                '---',
-                '',
-                '温馨提示: 您可以直接使用 `/auto-fix` 命令来自动修复这些文件.',
-                'Warm reminder: You can use the `/auto-fix` command to automatically fix these files.',
-                '',
-                '该命令会将图片压缩到 1 MiB 内, 并且去除**所有的 EXIF**信息, 若您不希望文件被改动, 请自行处理后重新提交 PR',
-                'This command will compress images to under 1 MiB and strip all EXIF metadata.',
-                'If you do not want your files modified, please fix them yourself and push again.',
-              ].join('\n');
-
-              try {
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: prNumber,
-                  body,
-                });
-              } catch (e) {
-                core.warning(`Cannot comment: ${e.message}. Check repo Settings > Actions > Workflow permissions.`);
-              }
-              core.setFailed('High-sensitivity EXIF data detected.');
-            } else {
-              core.info('No high-sensitivity EXIF data found.');
+            try {
+              await run();
+            } catch (error) {
+              core.setFailed('Check incomplete; see the job summary.');
+              addItems('Check incomplete / 检查未完成', [error instanceof Incomplete
+                ? error.message : 'A GitHub API or runner operation failed. Please retry.']);
+              await core.summary.write();
             }
