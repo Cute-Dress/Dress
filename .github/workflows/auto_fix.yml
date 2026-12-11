@@ -51,7 +51,7 @@ jobs:
     steps:
       # Keep the mutable PR image tree separate from trusted automation.
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -59,7 +59,7 @@ jobs:
 
       # issue_comment github.sha is the trusted default-branch commit, not PR code.
       - name: Checkout trusted automation
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -70,7 +70,7 @@ jobs:
 
       - name: Acknowledge command and start processing
         id: init
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').acknowledge({ github, context, core });
@@ -91,7 +91,7 @@ jobs:
 
       - name: Resolve PR head
         id: prhead
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').resolveHead({ github, context, core });
@@ -304,7 +304,7 @@ jobs:
     steps:
       # issue_comment github.sha is the trusted default-branch commit, not PR code.
       - name: Checkout trusted automation
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -315,7 +315,7 @@ jobs:
 
       - name: Request image rechecks
         id: dispatch
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9.0.0
         env:
           HEAD_SHA: ${{ needs.auto-fix.outputs.pushed_sha }}
           PREVIOUS_SHA: ${{ needs.auto-fix.outputs.previous_sha }}
@@ -334,7 +334,7 @@ jobs:
     steps:
       # issue_comment github.sha is the trusted default-branch commit, not PR code.
       - name: Checkout trusted automation
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -344,7 +344,7 @@ jobs:
           path: auto-fix-trusted
 
       - name: Report Completion
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9.0.0
         env:
           COMPRESS_OUTCOME: ${{ needs.auto-fix.outputs.compress_outcome }}
           PUSH_OUTCOME: ${{ needs.auto-fix.outputs.push_outcome }}
