@@ -366,6 +366,7 @@ jobs:
     needs: [auto-fix, recheck]
     if: ${{ always() && !cancelled() && needs.auto-fix.result != 'skipped' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     permissions:
       issues: write
     steps:

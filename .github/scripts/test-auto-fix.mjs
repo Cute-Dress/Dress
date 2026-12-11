@@ -4,11 +4,21 @@ import { test } from 'node:test';
 
 const yaml = readFileSync(new URL('../workflows/auto_fix.yml', import.meta.url), 'utf8');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-function script(job) {
-  const block = yaml.split(`\n  ${job}:\n`)[1];
+function script(job, source = yaml) {
+  // Git checkouts on Windows may use CRLF; both extraction patterns expect LF.
+  const normalized = source.replace(/\r\n/g, '\n');
+  const block = normalized.split(`\n  ${job}:\n`)[1];
   const body = block.match(/\n          script: \|\n((?: {12}[^\n]*\n|\n)+)/)[1];
   return new AsyncFunction('github', 'context', 'core', 'process', 'setTimeout', body);
 }
+
+test('inline scripts load identically from LF and CRLF workflows', () => {
+  const lf = yaml.replace(/\r\n/g, '\n');
+  const crlf = lf.replace(/\n/g, '\r\n');
+  for (const job of ['recheck', 'report']) {
+    assert.equal(script(job, crlf).toString(), script(job, lf).toString());
+  }
+});
 
 const dispatch = script('recheck');
 const report = script('report');
