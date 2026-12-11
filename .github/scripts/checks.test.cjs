@@ -13,14 +13,8 @@ const names = { size: 'file_size', exif: 'exif', content: 'pr_content' };
 const workflows = Object.fromEntries(Object.entries(names).map(([id, name]) => [id,
   fs.readFileSync(path.join(workflowDir, `check_${name}.yml`), 'utf8').replace(/\r\n/g, '\n'),
 ]));
-function script(yaml) {
-  const block = yaml.split('          script: |\n')[1];
-  assert.ok(block, 'workflow has an inline script block');
-  return block.split('\n').map(line => line.slice(12)).join('\n');
-}
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const runners = Object.fromEntries(Object.entries(workflows).map(([id, yaml]) => [id,
-  new AsyncFunction('github', 'context', 'core', 'require', script(yaml)),
+const runners = Object.fromEntries(Object.entries(names).map(([id, name]) => [id,
+  require(`./check-${name.replaceAll('_', '-')}.cjs`),
 ]));
 
 const head = 'a'.repeat(40);
@@ -75,17 +69,19 @@ async function run(id, options = {}) {
     },
   };
   const load = name => options.exec && name === 'node:child_process' ? { execFile: options.exec } : require(name);
-  await runners[id](github, context, core, load);
+  await runners[id]({ github, context, core, load });
   return { calls, failure: failures[0], summary: lines.join('\n'), logs: logs.join('\n') };
 }
 
 for (const id of Object.keys(names)) {
-  test(`${id}: fork workflow uses read-only permissions and no checkout/secrets`, () => {
+  test(`${id}: fork workflow uses read-only permissions and credential-free sparse checkout`, () => {
     const yaml = workflows[id];
     assert.match(yaml, /pull_request:\n\s+types: \[opened, synchronize, reopened, edited\]/);
     assert.match(yaml, /permissions:\n  contents: read\n  pull-requests: read\n\n/);
-    assert.doesNotMatch(yaml, /pull_request_target|secrets\.|actions\/checkout|issues\.|\.createComment/);
-    assert.doesNotMatch(script(yaml), /\$\{\{/);
+    assert.doesNotMatch(yaml, /pull_request_target|secrets\.|issues\.|\.createComment/);
+    assert.match(yaml, /fetch-depth: 1\n\s+persist-credentials: false\n\s+sparse-checkout: \.github\/scripts/);
+    assert.ok(yaml.includes(`/.github/scripts/check-${names[id].replaceAll('_', '-')}.cjs`));
+    assert.doesNotMatch(yaml.split('          script: |\n')[1], /\$\{\{/);
   });
   test(`${id}: lists every page and checks snapshots before reading images`, async () => {
     const files = [...Array.from({ length: 100 }, (_, i) => image(`M/moe/${i}.txt`)), image('M/moe/last.JPG')];

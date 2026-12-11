@@ -1,4 +1,4 @@
-# Keep the script inline: no checkout of PR code or dependency on a new base-branch helper.
+# Read-only jobs load scripts from this run's checkout; no persisted credentials or dependencies.
 name: Check PR Content
 
 on:
@@ -18,148 +18,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Checkout check modules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: Check PR content
         uses: actions/github-script@v8
         with:
           script: |
-            const { owner, repo } = context.repo;
-            const SHA = /^[a-f0-9]{40}$/i;
-            const PAGE_SIZE = 100;
-            const MAX_FILES = 3000; // pulls.listFiles hard limit
-            const request = { timeout: 15000 };
-            const IMAGE_EXT = /\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$/i;
-            const ACTIVE = new Set(['added', 'modified', 'renamed', 'copied']);
-            const isImage = f => ACTIVE.has(f.status) && IMAGE_EXT.test(f.filename);
-            const getType = body => (body || '').match(/<!--\s*pr-type:\s*(\S+)\s*-->/)?.[1];
-
-            class Incomplete extends Error {}
-            function validateSnapshot(pr, expectedHead) {
-              if (pr?.state !== 'open' || !SHA.test(pr?.head?.sha || '') ||
-                  pr.head.sha.toLowerCase() !== expectedHead.toLowerCase() ||
-                  !SHA.test(pr?.base?.sha || '')) {
-                throw new Incomplete('The open PR no longer matches the requested head, or its refs are unavailable.');
-              }
-            }
-
-            async function listFiles(params, before, expectedHead) {
-              const count = before.changed_files;
-              if (!Number.isSafeInteger(count) || count < 0 || count > MAX_FILES) {
-                throw new Incomplete('Invalid or unsupported changed_files (GitHub limits the list to 3,000 files).');
-              }
-              const files = [];
-              const seen = new Set();
-              // Check a final short page, except at the API's hard limit.
-              for (let page = 1; page <= MAX_FILES / PAGE_SIZE; page++) {
-                const { data } = await github.rest.pulls.listFiles({ ...params, per_page: PAGE_SIZE, page });
-                const expected = Math.min(PAGE_SIZE, count - files.length);
-                if (!Array.isArray(data) || data.length !== expected) {
-                  throw new Incomplete('The changed-file list does not match changed_files.');
-                }
-                for (const file of data) {
-                  if (typeof file?.filename !== 'string' || !file.filename ||
-                      typeof file.status !== 'string' || seen.has(file.filename)) {
-                    throw new Incomplete('The changed-file list contains invalid or duplicate entries.');
-                  }
-                  seen.add(file.filename);
-                  files.push(file);
-                }
-                if (data.length < PAGE_SIZE) break;
-              }
-              const { data: after } = await github.rest.pulls.get(params);
-              validateSnapshot(after, expectedHead);
-              if (files.length !== count || after.changed_files !== count ||
-                  after.head.sha !== before.head.sha || after.base.sha !== before.base.sha ||
-                  after.body !== before.body) {
-                throw new Incomplete('The PR changed while its files were being listed.');
-              }
-              return files;
-            }
-
-            // Render untrusted paths/text literally, never as Markdown or workflow commands.
-            function addItems(title, items) {
-              core.summary.addHeading(title, 3);
-              if (!items.length) return;
-              const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-              core.summary.addRaw(`<pre>${items.slice(0, 40).map(item => escape(item.slice(0, 800))).join('\n')}</pre>`, true);
-              if (items.length > 40) core.summary.addRaw(`… and ${items.length - 40} more.`, true);
-            }
-
-            const ROOT_EXEMPTIONS = new Set([
-              '.gitattributes', '.gitignore', 'CONTRIBUTING.md', 'EXIF.md',
-              'GUIDE.md', 'LICENSE', 'README.md', 'Q&A.md',
-            ]);
-
-            function misplacedFiles(files) {
-              const misplaced = [];
-              for (const { filename, status } of files) {
-                if (!ACTIVE.has(status)) continue;
-                const parts = filename.split('/'); // Git paths use '/', not Windows separators.
-                const [bucket, contributor = ''] = parts;
-                if (bucket === '.github' || (parts.length === 1 && ROOT_EXEMPTIONS.has(bucket))) continue;
-                const first = contributor.trim().charAt(0);
-                const expected = /^[a-z]$/i.test(first) ? first.toUpperCase() : '#';
-                if (parts.length < 3 || bucket !== expected) {
-                  misplaced.push(JSON.stringify(filename) + ' (expected ' + expected + '/' + JSON.stringify(contributor) + '/…)');
-                }
-              }
-              return misplaced;
-            }
-
-            async function run() {
-              const prNumber = context.payload.pull_request?.number;
-              const expectedHead = context.payload.pull_request?.head?.sha;
-              if (context.eventName !== 'pull_request' || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
-                  typeof expectedHead !== 'string' || !SHA.test(expectedHead)) {
-                throw new Incomplete('Missing or invalid pull_request snapshot.');
-              }
-              const params = { owner, repo, pull_number: prNumber, request };
-              const { data: pr } = await github.rest.pulls.get(params);
-              validateSnapshot(pr, expectedHead);
-              const eventBase = context.payload.pull_request?.base?.sha;
-              if (eventBase && eventBase !== pr.base.sha) {
-                throw new Incomplete('The PR base changed after the triggering event.');
-              }
-              const body = pr.body || '';
-              const type = getType(body);
-              const sections = [];
-              const boxes = body.split(/\r?\n/).map(line => line.match(/^\s*-\s*\[([ xX])\]\s*(.*)$/)).filter(Boolean);
-              if (!boxes.length) {
-                sections.push(['缺少自查清单 / Missing checklist', ['Use the PR template and keep its checklist.']]);
-              } else {
-                const unchecked = boxes.filter(box => box[1] === ' ').map(box => JSON.stringify(box[2].trim() || '(untitled item)'));
-                if (unchecked.length) sections.push(['请勾选所有清单项 / Complete all checklist items', unchecked]);
-              }
-
-              if (!type || type === 'images' || type === 'ci_wf') {
-                const files = await listFiles(params, pr, expectedHead);
-                if (type === 'ci_wf') {
-                  const outside = files.filter(f => ACTIVE.has(f.status) && f.filename !== '.github' && !f.filename.startsWith('.github/'));
-                  if (outside.length) sections.push(['CI 改动须在 .github/ 内 / CI changes must stay under .github/', outside.map(f => JSON.stringify(f.filename))]);
-                } else {
-                  if (!files.some(isImage)) sections.push(['未检测到图片 / No changed images', [type
-                    ? 'Add a photo, or use the corresponding CI / docs / others template.'
-                    : 'No pr-type tag: treated as images. Add a photo or use the corresponding CI / docs / others template.']]);
-                  const misplaced = misplacedFiles(files);
-                  if (misplaced.length) sections.push(['路径不符 / Expected A-Z or # / nickname / file', misplaced]);
-                }
-              } else if (type !== 'docs' && type !== 'others') {
-                sections.push(['未知 PR 类型 / Unrecognized pr-type', ['Use images / ci_wf / docs / others from the templates.']]);
-              }
-
-              if (sections.length) {
-                core.setFailed('PR content check failed.');
-                for (const [title, items] of sections) addItems(title, items);
-                await core.summary.write();
-              } else {
-                core.info('PR content check passed.');
-              }
-            }
-
-            try {
-              await run();
-            } catch (error) {
-              core.setFailed('Check incomplete; see the job summary.');
-              addItems('Check incomplete / 检查未完成', [error instanceof Incomplete
-                ? error.message : 'A GitHub API or runner operation failed. Please retry.']);
-              await core.summary.write();
-            }
+            const check = require(process.env.GITHUB_WORKSPACE + '/.github/scripts/check-pr-content.cjs');
+            await check({ github, context, core });
