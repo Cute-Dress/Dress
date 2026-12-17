@@ -58,7 +58,9 @@
 
 ## 🔍 如何自查
 
-提交前可用以下命令查看图片中是否残留高敏感信息：  
+检查仅针对本次 PR 新增或内容变化的图片，不扫描未涉及的历史图片；已有图片只改名且内容不变时，跳过元数据和大小检查。普通拍摄参数仍允许保留。
+
+提交前可用以下命令查看图片中是否残留当前检查器禁止的高敏感信息：
 
 ```bash
 # 安装 exiftool
@@ -67,17 +69,30 @@
 # Windows: https://exiftool.org/
 
 # 检查单张图片
-exiftool -GPS:all -IPTC:City -IPTC:Country-PrimaryLocationName \
-  -XMP-photoshop:City -XMP-iptcCore:CreatorWorkEmail your_photo.jpg
+exiftool -config '' -G1 -Warning -Error \
+  -GPS:GPSLatitude -GPS:GPSLongitude -GPS:GPSAltitude \
+  -GPS:GPSDateStamp -GPS:GPSTimeStamp -GPS:GPSSpeed -GPS:GPSTrack -GPS:GPSImgDirection \
+  -IPTC:City -IPTC:Country-PrimaryLocationName -IPTC:Sub-location -IPTC:Province-State \
+  -XMP-photoshop:City -XMP-photoshop:Country -XMP-photoshop:State \
+  -XMP-iptcCore:CreatorWorkEmail -XMP-iptcCore:CreatorWorkTelephone \
+  -XMP-iptcCore:CreatorCity -XMP-iptcCore:CreatorCountry -XMP-iptcCore:CreatorPostalCode \
+  your_photo.jpg
 
-# 若以上命令无任何输出，说明高敏感字段均已清除。
+# 应确认没有上述敏感字段，且文件能正常解析；没有输出本身不保证检查成功。
 ```
 
-### 完整清除所有元数据
+### 主动清理元数据
 ```bash
-# 删除全部 EXIF/XMP/IPTC（最彻底）
-exiftool -all= -o cleaned_photo.jpg your_photo.jpg
+# 广泛清理 EXIF/XMP/IPTC，但保留方向与 ICC 色彩配置
+exiftool -config '' -all= -tagsFromFile @ -Orientation -ICC_Profile \
+  -o cleaned_photo.jpg your_photo.jpg
 ```
+
+不同格式的可写元数据范围不同，此命令不保证清除所有信息。请在清理后重新自查，并确认图片方向、颜色和内容符合预期；不要仅凭命令退出成功就认为敏感信息已全部删除。
+
+在 PR 评论 `/auto-fix` 可主动请求更广的元数据清理和超限图片压缩，清理范围可以大于检查禁止的字段范围。自动清理保留方向和 ICC 色彩配置；重新压缩可能影响画质或显示效果，请在合并前核对结果。流程会在推送前按同一敏感字段规则及 1 MiB 大小限制验证，验证失败不推送半修复结果。
+
+检查仅允许已确认的 `MicrosoftPhoto` 命名空间 URI 修复警告继续解析，仍会检测敏感字段；未知警告或解析错误仍报告“检查未完成”，不应使用忽略所有 warning 的方式绕过。
 
 ---
 
