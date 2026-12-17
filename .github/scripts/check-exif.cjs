@@ -1,23 +1,11 @@
 const createChecks = require('./pr-check-common.cjs');
 module.exports = async function check({ github, context, core, load = require }) {
-  const { resolveSnapshot, SHA, request, ACTIVE, isImage, getType, Incomplete, validateSnapshot, listFiles, addItems, getImageAtHead } = createChecks({ github, core });
-  const { owner, repo } = context.repo;
+  const { resolveSnapshot, request, selectImages, getType, Incomplete, listFiles, addItems, getImageAtHead } = createChecks({ github, core });
   const { execFile } = load('node:child_process');
   const fs = load('node:fs/promises');
   const path = load('node:path');
   const os = load('node:os');
-  const runExiftool = load('node:util').promisify(execFile);
-  const HIGH_SENS_ARGS = [
-    '-GPS:GPSLatitude', '-GPS:GPSLongitude', '-GPS:GPSAltitude',
-    '-GPS:GPSDateStamp', '-GPS:GPSTimeStamp',
-    '-GPS:GPSSpeed', '-GPS:GPSTrack', '-GPS:GPSImgDirection',
-    '-IPTC:City', '-IPTC:Country-PrimaryLocationName',
-    '-IPTC:Sub-location', '-IPTC:Province-State',
-    '-XMP-photoshop:City', '-XMP-photoshop:Country', '-XMP-photoshop:State',
-    '-XMP-iptcCore:CreatorWorkEmail', '-XMP-iptcCore:CreatorWorkTelephone',
-    '-XMP-iptcCore:CreatorCity', '-XMP-iptcCore:CreatorCountry',
-    '-XMP-iptcCore:CreatorPostalCode',
-  ];
+  const { inspect } = require('./image-metadata.cjs');
 
   async function downloadImage(pr, file) {
     const content = await getImageAtHead(pr, file);
@@ -40,33 +28,13 @@ module.exports = async function check({ github, context, core, load = require })
     return bytes;
   }
 
-  async function hasSensitiveExif(localFile) {
-    // Avoid shell interpretation and do not pass job credentials to the parser.
-    const { stdout, stderr } = await runExiftool('/usr/bin/exiftool', [
-      '-config', '', '-j', '-G1', '-FileType', '-MIMEType', '-Warning', '-Error',
-      ...HIGH_SENS_ARGS, '--', localFile,
-    ], { encoding: 'utf8', timeout: 10000, maxBuffer: 512 * 1024, env: { PATH: '/usr/bin:/bin' } });
-    const result = JSON.parse(stdout);
-    const tags = result?.[0];
-    if (stderr.trim() || !Array.isArray(result) || result.length !== 1 ||
-        tags?.SourceFile !== localFile.split(path.sep).join('/') || !tags['File:FileType'] ||
-        !/^image\//.test(tags['File:MIMEType'] || '') ||
-        Object.keys(tags).some(key => /(?:^|:)(?:Error|Warning)$/i.test(key))) {
-      throw new Incomplete('ExifTool could not reliably parse this image.');
-    }
-    const populated = value => Array.isArray(value) ? value.some(populated) :
-      value !== null && !/^(?:undef|00:00:00)?$/.test(String(value).trim());
-    const controls = new Set(['SourceFile', 'File:FileType', 'File:MIMEType']);
-    return Object.entries(tags).some(([key, value]) => !controls.has(key) && populated(value));
-  }
-
   async function run() {
     const { params, pr, expectedHead } = await resolveSnapshot(context);
     if ((getType(pr.body) || 'images') !== 'images') {
       core.info('Non-image PR type; skipping image check.');
       return;
     }
-    const images = (await listFiles(params, pr, expectedHead)).filter(isImage);
+    const images = await selectImages(params, pr, await listFiles(params, pr, expectedHead));
     if (!images.length) {
       core.info('No changed images; skipping image check.');
       return;
@@ -79,7 +47,7 @@ module.exports = async function check({ github, context, core, load = require })
       for (const image of images) {
         try {
           await fs.writeFile(localFile, await downloadImage(pr, image), { mode: 0o600 });
-          if (await hasSensitiveExif(localFile)) failed.push(JSON.stringify(image.filename));
+          if (await inspect(localFile, { execFile })) failed.push(JSON.stringify(image.filename));
         } catch {
           // API/ExifTool exceptions can contain raw file data/metadata; never log them.
           incomplete.push(JSON.stringify(image.filename));
@@ -92,7 +60,7 @@ module.exports = async function check({ github, context, core, load = require })
       core.setFailed(incomplete.length ? 'EXIF check incomplete; see the job summary.' : 'High-sensitivity EXIF data detected.');
       if (failed.length) {
         addItems('高敏感 EXIF / High-sensitivity EXIF', failed);
-        core.summary.addRaw('Remove GPS / address / contact tags and resubmit. Ordinary photo settings can stay. /auto-fix strips all EXIF and compresses images.', true);
+        core.summary.addRaw('Remove GPS / address / contact tags and resubmit. Ordinary photo settings can stay. /auto-fix broadly cleans metadata while retaining orientation/ICC, compresses oversized images, and verifies before pushing.', true);
       }
       if (incomplete.length) addItems('无法检查 / Could not download or parse images', incomplete);
       await core.summary.write();

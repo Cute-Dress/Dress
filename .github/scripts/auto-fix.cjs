@@ -123,7 +123,7 @@ The PR branch moved while this job was running, so nothing was pushed (to avoid 
         : requests.length === 1
           ? `\n仅成功请求补跑 ${requests[0]}。(Only this recheck was requested successfully.)`
           : "\n图片已推送，但未能请求补跑；请查看 Actions 日志。(Changes pushed, but no rechecks were requested; see Actions for details.)";
-    message = "**自动修复成功 (Auto-fix completed successfully)!**\n已去除全部 EXIF (如有) 并压缩超限图片 (如有)." + recheckNote;
+    message = "**自动修复成功 (Auto-fix completed successfully)!**\n已完成元数据清理（保留方向和 ICC 色彩配置）及超限图片压缩，并通过敏感字段与大小验证。无变更时无需推送。" + recheckNote;
   }
 
   if (Number.isSafeInteger(commentId) && commentId > 0) {
