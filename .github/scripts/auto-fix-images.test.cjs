@@ -34,6 +34,8 @@ test('list excludes identical renames and symlinks but includes changed rename c
   git('init', '-q');
   git('config', 'user.email', 'test@example.invalid');
   git('config', 'user.name', 'Test');
+  // Disposable fixture commits must not invoke the developer's global signing key.
+  git('config', 'commit.gpgsign', 'false');
   await fs.writeFile(path.join(cwd, 'old.jpg'), 'unchanged image');
   await fs.writeFile(path.join(cwd, 'edit.jpg'), 'original image');
   await fs.writeFile(path.join(cwd, 'document.txt'), 'new image extension');

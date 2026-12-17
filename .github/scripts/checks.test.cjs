@@ -225,7 +225,22 @@ test('EXIF: uses controlled execFile arguments, with no field values in reports'
   assert.equal(placeholder.failure, undefined);
 });
 
-test('EXIF: permits only the confirmed MicrosoftPhoto URI repair and still detects sensitive tags', async () => {
+test('EXIF: permits the audited namespace repair category and retains every diagnostic', async () => {
+  let args;
+  const repaired = await run('exif', { exec: fakeExif({
+    tags: { 'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+      'ExifTool:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:otherPrefix' },
+    onCall: call => { args = call.args; },
+  }) });
+  assert.equal(repaired.failure, undefined);
+  assert.ok(args.includes('-G1:4'));
+  assert.match((await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+    'ExifTool:Copy1:Warning': 'Truncated metadata block',
+  } }) })).failure, /incomplete/);
+});
+
+test('EXIF: permits the confirmed URI repair and still detects sensitive tags', async () => {
   const warning = '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto';
   const clean = await run('exif', { exec: fakeExif({ tags: { 'ExifTool:Warning': warning } }) });
   assert.equal(clean.failure, undefined);
@@ -241,6 +256,47 @@ test('EXIF: permits only the confirmed MicrosoftPhoto URI repair and still detec
   ]) {
     assert.match((await run('exif', { exec: fakeExif({ tags }) })).failure, /incomplete/);
   }
+});
+
+test('EXIF: an allowed first warning cannot hide a Copy1 Error', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'ExifTool:Copy1:Error': secret,
+  } }) });
+  assert.match(result.failure, /EXIF check incomplete/);
+  assert.match(result.summary, /Could not download or parse images/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: two allowed warnings cannot hide repeated sensitive tag values', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'ExifTool:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+    'XMP-iptcCore:CreatorWorkEmail': secret,
+    'XMP-iptcCore:Copy1:CreatorWorkEmail': secret,
+  } }) });
+  assert.equal(result.failure, 'High-sensitivity EXIF data detected.');
+  assert.match(result.summary, /High-sensitivity EXIF/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: an empty first sensitive tag cannot hide a populated Copy1 tag', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'XMP-iptcCore:CreatorWorkEmail': '',
+    'XMP-iptcCore:Copy1:CreatorWorkEmail': secret,
+  } }) });
+  assert.equal(result.failure, 'High-sensitivity EXIF data detected.');
+  assert.match(result.summary, /High-sensitivity EXIF/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: an unknown diagnostic group cannot borrow the warning allowance', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'Unknown:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+  } }) });
+  assert.match(result.failure, /EXIF check incomplete/);
+  assert.match(result.summary, /Could not download or parse images/);
 });
 
 test('EXIF: fetches a verified Git blob when Contents has no inline data', async () => {
