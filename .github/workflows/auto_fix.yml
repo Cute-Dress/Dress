@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: read
+      pull-requests: write
       issues: write
     outputs:
       push_reason: ${{ steps.push.outputs.reason }}
@@ -311,6 +311,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      pull-requests: write
     steps:
       # issue_comment github.sha is the trusted default-branch commit, not PR code.
       - name: Checkout trusted automation
@@ -334,4 +335,4 @@ jobs:
           COMMENT_ID: ${{ needs.auto-fix.outputs.comment_id }}
         with:
           script: |
-            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').report({ github, context, process });
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').report({ github, context, core, process });

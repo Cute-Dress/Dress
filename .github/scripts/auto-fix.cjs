@@ -89,7 +89,7 @@ async function dispatch({ github, context, core, process, setTimeout }) {
   if (requested.length !== workflows.length) core.setFailed('Not all image rechecks were requested.');
 }
 
-async function report({ github, context, process }) {
+async function report({ github, context, core, process }) {
   const compressOutcome = process.env.COMPRESS_OUTCOME;
   const pushOutcome = process.env.PUSH_OUTCOME;
   const pushReason = process.env.PUSH_REASON;
@@ -134,20 +134,28 @@ The PR branch moved while this job was running, so nothing was pushed (to avoid 
     message = "**自动修复成功 (Auto-fix completed successfully)!**\n已完成元数据清理（保留方向和 ICC 色彩配置）及超限图片压缩，并通过敏感字段与大小验证。无变更时无需推送。" + recheckNote;
   }
 
-  if (Number.isSafeInteger(commentId) && commentId > 0) {
-    await github.rest.issues.updateComment({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      comment_id: parseInt(commentId, 10),
-      body: message
-    });
-  } else {
-    await github.rest.issues.createComment({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: context.issue.number,
-      body: message
-    });
+  try {
+    if (Number.isSafeInteger(commentId) && commentId > 0) {
+      await github.rest.issues.updateComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        comment_id: parseInt(commentId, 10),
+        body: message
+      });
+    } else {
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: context.issue.number,
+        body: message
+      });
+    }
+  } catch {
+    core.warning('Unable to publish the auto-fix completion comment; continuing.');
+    await core.summary
+      .addHeading('Auto-fix notification unavailable')
+      .addRaw('Image processing/recheck outcomes are shown in this workflow; the completion comment could not be published.', true)
+      .write();
   }
 }
 

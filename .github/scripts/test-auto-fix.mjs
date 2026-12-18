@@ -223,6 +223,43 @@ test('workflow never grants action-write to the image processing job', () => {
   assert.doesNotMatch(yaml.split('\n  recheck:')[0], /actions: write/);
 });
 
+test('completion comment publication is best effort with a safe summary for create and update failures', async () => {
+  for (const commentId of ['', '5050']) {
+    const secret = 'report-secret-token';
+    const error = Object.freeze(Object.assign(new Error(secret), {
+      status: 403, response: { data: secret }, request: { headers: { authorization: secret } },
+    }));
+    const warnings = [];
+    const summaryCalls = [];
+    const calls = [];
+    const summary = {
+      addHeading: (...args) => { summaryCalls.push(['heading', ...args]); return summary; },
+      addRaw: (...args) => { summaryCalls.push(['raw', ...args]); return summary; },
+      write: async () => { summaryCalls.push(['write']); },
+    };
+    const github = { rest: { issues: {
+      createComment: async () => { calls.push('create'); throw error; },
+      updateComment: async () => { calls.push('update'); throw error; },
+    } } };
+    await report({ github, context, core: {
+      warning: (...args) => warnings.push(args), summary,
+    }, process: { env: {
+      COMPRESS_OUTCOME: 'failure', PUSH_OUTCOME: 'failure',
+      COMMENT_ID: commentId, FAILED_LIST: secret,
+    } } });
+    assert.deepEqual(calls, [commentId ? 'update' : 'create']);
+    assert.deepEqual(warnings, [['Unable to publish the auto-fix completion comment; continuing.']]);
+    assert.deepEqual(summaryCalls, [
+      ['heading', 'Auto-fix notification unavailable'],
+      ['raw', 'Image processing/recheck outcomes are shown in this workflow; the completion comment could not be published.', true],
+      ['write'],
+    ]);
+    assert.ok(!JSON.stringify([warnings, summaryCalls]).includes(secret));
+    assert.equal(error.message, secret);
+    assert.equal(error.status, 403);
+  }
+});
+
 test('completion distinguishes no change, denied push and every dispatch result', async () => {
   for (const [reason, requests, outcome, expected] of [
     ['no_changes', '', 'success', /no rechecks requested/i],
@@ -234,7 +271,7 @@ test('completion distinguishes no change, denied push and every dispatch result'
   ]) {
     let comment;
     const github = { rest: { issues: { updateComment: async data => { comment = data; } } } };
-    await report({ github, context, process: { env: {
+    await report({ github, context, core: { warning: () => assert.fail('successful publication must not warn') }, process: { env: {
       COMPRESS_OUTCOME: 'success', PUSH_OUTCOME: outcome, PUSH_REASON: reason,
       REQUESTS: requests, COMMENT_ID: '5050', FAILED_LIST: '${not_evaluated}',
     } } });
