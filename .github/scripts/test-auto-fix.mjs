@@ -218,6 +218,11 @@ test('invalid, stale, closed and timed-out requests never dispatch', async () =>
   }
 });
 
+test('compression failure remains a failed job even when notification succeeds', () => {
+  const block = yaml.split('\n  auto-fix:\n')[1].split('\n  recheck:\n')[0];
+  assert.match(block, /name: Fail when compression did not complete\s+if:.*always\(\).*steps\.compress\.outcome == 'failure'[\s\S]*?exit 1/);
+});
+
 test('workflow never grants action-write to the image processing job', () => {
   assert.match(yaml, /\n  recheck:[\s\S]+?if:.*push_reason == 'pushed'[\s\S]+?actions: write/);
   assert.doesNotMatch(yaml.split('\n  recheck:')[0], /actions: write/);
