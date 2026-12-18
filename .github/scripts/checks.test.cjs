@@ -225,6 +225,80 @@ test('EXIF: uses controlled execFile arguments, with no field values in reports'
   assert.equal(placeholder.failure, undefined);
 });
 
+test('EXIF: permits the audited namespace repair category and retains every diagnostic', async () => {
+  let args;
+  const repaired = await run('exif', { exec: fakeExif({
+    tags: { 'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+      'ExifTool:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:otherPrefix' },
+    onCall: call => { args = call.args; },
+  }) });
+  assert.equal(repaired.failure, undefined);
+  assert.ok(args.includes('-G1:4'));
+  assert.match((await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+    'ExifTool:Copy1:Warning': 'Truncated metadata block',
+  } }) })).failure, /incomplete/);
+});
+
+test('EXIF: permits the confirmed URI repair and still detects sensitive tags', async () => {
+  const warning = '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto';
+  const clean = await run('exif', { exec: fakeExif({ tags: { 'ExifTool:Warning': warning } }) });
+  assert.equal(clean.failure, undefined);
+  const sensitive = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': warning, 'XMP-iptcCore:CreatorWorkEmail': secret,
+  } }) });
+  assert.equal(sensitive.failure, 'High-sensitivity EXIF data detected.');
+  for (const tags of [
+    { 'ExifTool:Warning': warning + ' extra' },
+    { 'ExifTool:Warning': [warning, 'Unknown warning'] },
+    { 'ExifTool:Error': warning },
+    { 'XMP:Warning': warning },
+  ]) {
+    assert.match((await run('exif', { exec: fakeExif({ tags }) })).failure, /incomplete/);
+  }
+});
+
+test('EXIF: an allowed first warning cannot hide a Copy1 Error', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'ExifTool:Copy1:Error': secret,
+  } }) });
+  assert.match(result.failure, /EXIF check incomplete/);
+  assert.match(result.summary, /Could not download or parse images/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: two allowed warnings cannot hide repeated sensitive tag values', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'ExifTool:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+    'XMP-iptcCore:CreatorWorkEmail': secret,
+    'XMP-iptcCore:Copy1:CreatorWorkEmail': secret,
+  } }) });
+  assert.equal(result.failure, 'High-sensitivity EXIF data detected.');
+  assert.match(result.summary, /High-sensitivity EXIF/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: an empty first sensitive tag cannot hide a populated Copy1 tag', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'XMP-iptcCore:CreatorWorkEmail': '',
+    'XMP-iptcCore:Copy1:CreatorWorkEmail': secret,
+  } }) });
+  assert.equal(result.failure, 'High-sensitivity EXIF data detected.');
+  assert.match(result.summary, /High-sensitivity EXIF/);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('EXIF: an unknown diagnostic group cannot borrow the warning allowance', async () => {
+  const result = await run('exif', { exec: fakeExif({ tags: {
+    'ExifTool:Warning': '[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto',
+    'Unknown:Copy1:Warning': '[minor] Fixed incorrect URI for xmlns:customPrefix',
+  } }) });
+  assert.match(result.failure, /EXIF check incomplete/);
+  assert.match(result.summary, /Could not download or parse images/);
+});
+
 test('EXIF: fetches a verified Git blob when Contents has no inline data', async () => {
   const result = await run('exif', {
     content: () => ({ ...fileData, encoding: 'none', content: '', download_url: 'https://invalid.example/' }),
@@ -257,16 +331,21 @@ test('EXIF: real parser accepts a clean PNG and rejects sensitive/corrupt inputs
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP8//8/AwMDEwMYAAAkBgMBXaJOiAAAAABJRU5ErkJggg==', 'base64');
     const fixture = path.join(temp, 'tiny.png');
     const exec = () => assert.fail('expected promisified execFile');
-    exec[promisify.custom] = (_cmd, args, options) => promisify(execFile)(realExif, args, options);
+    const invoke = (args, options = {}) => process.env.CHECKS_TEST_EXIFTOOL_PERL
+      ? execFileSync(process.env.CHECKS_TEST_EXIFTOOL_PERL, [realExif, ...args], options)
+      : execFileSync(realExif, args, options);
+    exec[promisify.custom] = (_cmd, args, options) => process.env.CHECKS_TEST_EXIFTOOL_PERL
+      ? promisify(execFile)(process.env.CHECKS_TEST_EXIFTOOL_PERL, [realExif, ...args], options)
+      : promisify(execFile)(realExif, args, options);
     const check = bytes => run('exif', {
       files: [image('M/moe/tiny.png')], exec,
       content: () => ({ ...fileData, size: bytes.length, content: bytes.toString('base64') }),
     });
     fs.writeFileSync(fixture, png);
     assert.equal((await check(png)).failure, undefined);
-    execFileSync(realExif, ['-overwrite_original', '-EXIF:ISO=200', fixture], { stdio: 'pipe' });
+    invoke(['-overwrite_original', '-EXIF:ISO=200', fixture], { stdio: 'pipe' });
     assert.equal((await check(fs.readFileSync(fixture))).failure, undefined);
-    execFileSync(realExif, ['-overwrite_original', `-XMP-iptcCore:CreatorWorkEmail=${secret}`, fixture], { stdio: 'pipe' });
+    invoke(['-overwrite_original', `-XMP-iptcCore:CreatorWorkEmail=${secret}`, fixture], { stdio: 'pipe' });
     const sensitive = await check(fs.readFileSync(fixture));
     assert.equal(sensitive.failure, 'High-sensitivity EXIF data detected.');
     assert.ok(!JSON.stringify(sensitive).includes(secret));

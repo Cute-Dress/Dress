@@ -52,6 +52,38 @@ module.exports = function createChecks({ github, core }) {
     return files;
   }
 
+  // Both callers pass the upstream context.repo in params, never a fork or raw_url.
+  async function selectImages(params, pr, files) {
+    const images = files.filter(isImage);
+    const candidates = images.filter(file => file.status === 'renamed' &&
+      typeof file.previous_filename === 'string' && IMAGE_EXT.test(file.previous_filename));
+    if (!candidates.length) return images;
+    if (!SHA.test(pr?.base?.sha || '') || !SHA.test(pr?.head?.sha || '')) {
+      throw new Incomplete('Rename comparison refs are unavailable.');
+    }
+    const { data: comparison } = await github.rest.repos.compareCommits({
+      owner: params.owner, repo: params.repo, base: pr.base.sha, head: pr.head.sha, request,
+    });
+    const mergeBase = comparison?.merge_base_commit?.sha;
+    if (!SHA.test(mergeBase || '')) throw new Incomplete('Rename merge base is unavailable.');
+    const unchanged = new Set();
+    for (const file of candidates) {
+      const segments = file.previous_filename.split('/');
+      const invalidPath = value => value.split('/').some(s => !s || s === '.' || s === '..') ||
+        /[\\\u0000-\u001f\u007f]/.test(value);
+      if (!SHA.test(file.sha || '') || invalidPath(file.previous_filename) || invalidPath(file.filename)) {
+        throw new Incomplete('Rename source path or blob SHA is unavailable.');
+      }
+      const encodedPath = segments.map(encodeURIComponent).join('/');
+      const { data } = await github.request(`GET /repos/{owner}/{repo}/contents/${encodedPath}`, {
+        owner: params.owner, repo: params.repo, ref: mergeBase,
+        headers: { accept: 'application/vnd.github.object+json' }, request,
+      });
+      if (data?.type === 'file' && !data.submodule_git_url && data.sha === file.sha) unchanged.add(file);
+    }
+    return images.filter(file => !unchanged.has(file));
+  }
+
   // Render untrusted paths/text literally, never as Markdown or workflow commands.
   function addItems(title, items) {
     core.summary.addHeading(title, 3);
@@ -117,5 +149,5 @@ module.exports = function createChecks({ github, core }) {
     return { params, pr, expectedHead };
   }
 
-  return { resolveSnapshot, SHA, request, ACTIVE, isImage, getType, Incomplete, validateSnapshot, listFiles, addItems, getImageAtHead };
+  return { resolveSnapshot, SHA, request, ACTIVE, isImage, getType, Incomplete, validateSnapshot, listFiles, selectImages, addItems, getImageAtHead };
 };
