@@ -2,19 +2,27 @@
 
 // Runtime dependencies are injected so workflow behavior is directly testable.
 async function acknowledge({ github, context, core }) {
-  await github.rest.reactions.createForIssueComment({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    comment_id: context.payload.comment.id,
-    content: "rocket"
-  });
-  const response = await github.rest.issues.createComment({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    issue_number: context.issue.number,
-    body: "自动修复工作中... (Auto-fix initiated! Processing images...)"
-  });
-  core.setOutput("comment_id", response.data.id);
+  try {
+    await github.rest.reactions.createForIssueComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      comment_id: context.payload.comment.id,
+      content: "rocket"
+    });
+  } catch {
+    core.warning('Unable to add the auto-fix acknowledgement reaction; continuing.');
+  }
+  try {
+    const response = await github.rest.issues.createComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: context.issue.number,
+      body: "自动修复工作中... (Auto-fix initiated! Processing images...)"
+    });
+    core.setOutput("comment_id", response.data.id);
+  } catch {
+    core.warning('Unable to create the auto-fix progress comment; continuing.');
+  }
 }
 
 async function resolveHead({ github, context, core }) {

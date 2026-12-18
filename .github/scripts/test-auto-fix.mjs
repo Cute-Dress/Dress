@@ -67,6 +67,80 @@ test('acknowledgement reacts and exposes the progress comment ID', async () => {
   assert.deepEqual(output, { comment_id: 123 });
 });
 
+test('acknowledgement still creates a progress comment when the reaction is forbidden', async () => {
+  const secret = 'reaction-secret-token';
+  const error = Object.freeze(Object.assign(new Error(secret), {
+    status: 403, response: { data: secret }, request: { headers: { authorization: secret } },
+  }));
+  const calls = [];
+  const warnings = [];
+  const output = {};
+  const github = { rest: {
+    reactions: { createForIssueComment: async () => { calls.push('reaction'); throw error; } },
+    issues: { createComment: async () => { calls.push('comment'); return { data: { id: 123 } }; } },
+  } };
+  await acknowledge({ github, context: { ...context, payload: { comment: { id: 42 } } }, core: {
+    setOutput: (key, value) => { output[key] = value; },
+    warning: (...args) => warnings.push(args),
+  } });
+  assert.deepEqual(calls, ['reaction', 'comment']);
+  assert.deepEqual(output, { comment_id: 123 });
+  assert.deepEqual(warnings, [['Unable to add the auto-fix acknowledgement reaction; continuing.']]);
+  assert.ok(!JSON.stringify(warnings).includes(secret));
+  assert.equal(error.message, secret);
+  assert.equal(error.status, 403);
+});
+
+test('acknowledgement completes without a comment ID when the progress comment is rejected', async () => {
+  const secret = 'comment-secret-token';
+  const error = Object.freeze(Object.assign(new Error(secret), {
+    status: 403, response: { data: secret }, request: { headers: { authorization: secret } },
+  }));
+  const calls = [];
+  const warnings = [];
+  const output = {};
+  const github = { rest: {
+    reactions: { createForIssueComment: async () => { calls.push('reaction'); } },
+    issues: { createComment: async () => { calls.push('comment'); throw error; } },
+  } };
+  await acknowledge({ github, context: { ...context, payload: { comment: { id: 42 } } }, core: {
+    setOutput: (key, value) => { output[key] = value; },
+    warning: (...args) => warnings.push(args),
+  } });
+  assert.deepEqual(calls, ['reaction', 'comment']);
+  assert.deepEqual(output, {});
+  assert.deepEqual(warnings, [['Unable to create the auto-fix progress comment; continuing.']]);
+  assert.ok(!JSON.stringify(warnings).includes(secret));
+  assert.equal(error.message, secret);
+  assert.equal(error.status, 403);
+});
+
+test('acknowledgement completes when both APIs reject without exposing error metadata', async () => {
+  const secret = 'both-apis-secret-token';
+  const errors = [403, 500].map(status => Object.freeze(Object.assign(new Error(secret), {
+    status, response: { data: secret }, request: { headers: { authorization: secret } },
+  })));
+  const calls = [];
+  const warnings = [];
+  const output = {};
+  const github = { rest: {
+    reactions: { createForIssueComment: async () => { calls.push('reaction'); throw errors[0]; } },
+    issues: { createComment: async () => { calls.push('comment'); throw errors[1]; } },
+  } };
+  await acknowledge({ github, context: { ...context, payload: { comment: { id: 42 } } }, core: {
+    setOutput: (key, value) => { output[key] = value; },
+    warning: (...args) => warnings.push(args),
+  } });
+  assert.deepEqual(calls, ['reaction', 'comment']);
+  assert.deepEqual(output, {});
+  assert.deepEqual(warnings, [
+    ['Unable to add the auto-fix acknowledgement reaction; continuing.'],
+    ['Unable to create the auto-fix progress comment; continuing.'],
+  ]);
+  assert.ok(!JSON.stringify(warnings).includes(secret));
+  assert.deepEqual(errors.map(error => [error.message, error.status]), [[secret, 403], [secret, 500]]);
+});
+
 test('head resolution outputs push metadata only for an available open PR', async () => {
   for (const [state, repo, valid] of [
     ['open', { clone_url: 'https://github.com/fork/repo.git' }, true],
