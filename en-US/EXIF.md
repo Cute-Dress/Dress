@@ -11,7 +11,7 @@ See the [Contribution Preparation](CONTRIBUTING.md) for photo submission criteri
 
 ---
 
-## 🔴 Highly Sensitive
+## 🔴 High risk
 
 **These fields are automatically detected by our CI workflow. A PR containing them will be asked to remove them.**
 
@@ -29,7 +29,7 @@ See the [Contribution Preparation](CONTRIBUTING.md) for photo submission criteri
 
 ---
 
-## 🟠 Moderately Sensitive
+## 🟠 Medium risk
 
 **These won't block your PR, but be aware — serial numbers in particular can link multiple photos back to the same device.**
 
@@ -42,7 +42,7 @@ See the [Contribution Preparation](CONTRIBUTING.md) for photo submission criteri
 
 ---
 
-## 🟡 Low Sensitivity
+## 🟡 Low risk
 
 **These generally carry low privacy risk and won't be flagged by our workflow.**
 
@@ -67,17 +67,24 @@ Before submitting, run the following to check if any high-sensitivity data remai
 # Windows: https://exiftool.org/
 
 # Check a single image
-exiftool -GPS:all -IPTC:City -IPTC:Country-PrimaryLocationName \
-  -XMP-photoshop:City -XMP-iptcCore:CreatorWorkEmail your_photo.jpg
+exiftool -config '' -G1 -Warning -Error \
+  -GPS:GPSLatitude -GPS:GPSLongitude -GPS:GPSAltitude \
+  -GPS:GPSDateStamp -GPS:GPSTimeStamp -GPS:GPSSpeed -GPS:GPSTrack -GPS:GPSImgDirection \
+  -IPTC:City -IPTC:Country-PrimaryLocationName -IPTC:Sub-location -IPTC:Province-State \
+  -XMP-photoshop:City -XMP-photoshop:Country -XMP-photoshop:State \
+  -XMP-iptcCore:CreatorWorkEmail -XMP-iptcCore:CreatorWorkTelephone \
+  -XMP-iptcCore:CreatorCity -XMP-iptcCore:CreatorCountry -XMP-iptcCore:CreatorPostalCode \
+  your_photo.jpg
 
-# If the command produces no output, all high-sensitivity fields have been removed.
+# If nothing is printed, that means no sensitive fields remain.
 ```
 
-### Strip all metadata
+### Strip metadata
 
 ```bash
-# Remove all metadata (most thorough)
-exiftool -all= -o cleaned_photo.jpg your_photo.jpg
+# Remove most metadata while keeping orientation and ICC profile
+exiftool -config '' -all= -tagsFromFile @ -Orientation -ICC_Profile \
+  -o cleaned_photo.jpg your_photo.jpg
 ```
 
 ---

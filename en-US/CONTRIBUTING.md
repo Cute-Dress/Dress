@@ -1,26 +1,26 @@
 ## Photo Submission Criteria
 
-- Stolen pictures and unauthorized photos of other people are not accepted.
-- Loveliness is righteous.
-- Gender is unlimited.
+- No stolen photos or unauthorized reposts.
+- Cuteness Is All You Need.
+- All genders welcome.
 
 ### Privacy Notice
 
-Please pay attention to preventing the accidental leakage of personal information. Please check carefully whether the EXIF information is properly handled (such as GPS tags) before you push the photo(s). If you want to delete EXIF, you can refer to the means below:
+To avoid accidentally leaking personal information, check that sensitive metadata (such as GPS tags in EXIF, XMP, or IPTC) has been handled properly before you push any photos. If you need to remove it, you can use one of the methods below:
 
 The project automatically blocks high-sensitivity metadata such as GPS, address, and contact fields. See the [EXIF field guide](EXIF.md) for the exact scope and sensitivity levels.
 
-> 1.Via [GIMP](https://www.gimp.org/downloads/)：Open GIMP and import the image you want to edit. Go to "File" > "Export As" and choose a format like JPEG. In the "Export Image" window, click on "Advanced Options". Uncheck the "Save EXIF data" option. Click "Export" to save the image without EXIF data.
+> 1.Use [GIMP](https://www.gimp.org/downloads/)：Open GIMP and import the image you want to edit. Go to "File" > "Export As" and choose a format like JPEG. In the "Export Image" window, click on "Advanced Options". Uncheck the "Save EXIF data" option. Click "Export" to save the image without EXIF data.
 > 
-> 2.Via Command-Line Tool [ExifTool](https://exiftool.org/)：Open the command prompt (Windows) or terminal (Mac/Linux).Use the following command to delete all EXIF information from the picture and save it as a new file:
+> 2.Use Command-Line Tool [ExifTool](https://exiftool.org/)：Open the command prompt (Windows) or terminal (Mac/Linux).Use the following command to delete most metadata while keeping orientation and ICC profile from the picture and save it as a new file:
 > ```bash
-> exiftool -all= -o new_image.jpg image.jpg
+> exiftool -config '' -all= -tagsFromFile @ -Orientation -ICC_Profile -o new_image.jpg image.jpg
 > ```
-> 3.Via Online Tools：Go to an online EXIF removal tool，Upload the image you want to edit. The website will automatically remove the EXIF data, and you can then download the processed image.(If you consider safety issues, please take other methods)
+> 3.Use Online Tools：Go to an online EXIF removal tool，Upload the image you want to edit. The website will automatically remove the metadata, and you can then download the processed image.(If you consider safety issues, please take other methods)
 >
 >*(If EXIF data still cannot be removed, you can use the /auto-fix command from the repository when merging your PR to remove it.)*
 
-### Pay attention to case sensitivity
+### Pay attention to photo size
 
 To prevent excessive resource usage on GitHub, please check the photo size before uploading. If it exceeds `1MB`, you need to compress the image.
 
