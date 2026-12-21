@@ -67,16 +67,23 @@ EXIF だけでなく、写真には **IPTC** や **XMP** などのメタデー�
 # Windows: https://exiftool.org/
 
 # 1枚の画像をチェック
-exiftool -GPS:all -IPTC:City -IPTC:Country-PrimaryLocationName \
-  -XMP-photoshop:City -XMP-iptcCore:CreatorWorkEmail your_photo.jpg
+exiftool -config '' -G1 -Warning -Error \
+  -GPS:GPSLatitude -GPS:GPSLongitude -GPS:GPSAltitude \
+  -GPS:GPSDateStamp -GPS:GPSTimeStamp -GPS:GPSSpeed -GPS:GPSTrack -GPS:GPSImgDirection \
+  -IPTC:City -IPTC:Country-PrimaryLocationName -IPTC:Sub-location -IPTC:Province-State \
+  -XMP-photoshop:City -XMP-photoshop:Country -XMP-photoshop:State \
+  -XMP-iptcCore:CreatorWorkEmail -XMP-iptcCore:CreatorWorkTelephone \
+  -XMP-iptcCore:CreatorCity -XMP-iptcCore:CreatorCountry -XMP-iptcCore:CreatorPostalCode \
+  your_photo.jpg
 
 # 上記コマンドで何も出力されなければ、センシティブなフィールドはすべて削除済みということです。
 ```
 
-### すべてのメタデータを完全に削除
+### メタデータを削除
 ```bash
-# EXIF/XMP/IPTC をすべて削除（最も徹底的）
-exiftool -all= -o cleaned_photo.jpg your_photo.jpg
+# EXIF/XMP/IPTC を削除する（画像の向きと ICC カラープロファイルは残す）
+exiftool -config '' -all= -tagsFromFile @ -Orientation -ICC_Profile \
+  -o cleaned_photo.jpg your_photo.jpg
 ```
 
 ---
