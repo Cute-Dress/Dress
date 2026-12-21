@@ -1,13 +1,13 @@
 # Auto-fix Image Files
 #
 # PR 评论 /auto-fix 触发 (仅维护者或 PR 作者).
-# 对变更图片: 去除全部 EXIF, 循环压缩至 <= 1 MiB, 再 push 回 PR 分支.
+# 对变更图片: 清理元数据（保留 Orientation/ICC）, 循环压缩至 <= 1 MiB, 验证后再 push 回 PR 分支.
 # push 成功后显式请求 size / EXIF 补跑；dispatch 不产生 PR required check.
 #
 # 重要常量 / 行为:
 #   IMAGE_EXT   与 size/exif 对齐的图片后缀
 #   MAX_SIZE    1024 * 1024 (1 MiB)
-#   EXIF        exiftool -all= 全清 (与检查评论说明一致)
+#   元数据      exiftool -all=，保留 Orientation/ICC；压缩后共享 inspect 再验证
 #   压缩        循环降质/缩小直到 <= 1 MiB; 仍失败才 reset 且不 push
 #   push        显式 git push <head-repo-url> HEAD:<head-ref>, 不依赖 gh 建立的 upstream
 #               (PR head 分支名等于默认分支 master 时, gh 会把本地分支改名为
@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: read
+      pull-requests: write
       issues: write
     outputs:
       push_reason: ${{ steps.push.outputs.reason }}
@@ -113,36 +113,11 @@ jobs:
           fi
           echo "BASE_SHA=$head" >> "$GITHUB_ENV"
 
-          git diff --name-only --diff-filter=ACMR -z "$PR_BASE_SHA...$head" -- \
-            | grep -ziE '\.(jpe?g|jfif|png|webp|tiff?|hei[cf]|avif|gif|bmp)$' \
-            > "$RUNNER_TEMP/changed_images.txt" || {
-              status=("${PIPESTATUS[@]}")
-              if [ "${status[0]}" -ne 0 ] || [ "${status[1]}" -ne 1 ]; then exit 1; fi
-            }
+          node "$GITHUB_WORKSPACE/auto-fix-trusted/.github/scripts/auto-fix-images.cjs" list "$head" "$PR_BASE_SHA" "$RUNNER_TEMP/changed_images.txt"
 
-      - name: Process Phase 1 - Remove EXIF Data
+      - name: Process Phase 1 - Remove Image Metadata
         run: |
-          if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then exit 0; fi
-
-          exif_files_changed=0
-          while IFS= read -r -d '' file; do
-            file="./$file"
-            # A Git symlink is not an image, including when its target exists.
-            if [ -L "$file" ]; then continue; fi
-            if [ -f "$file" ]; then
-              count=$(exiftool -EXIF:all -S -q -- "$file" 2>/dev/null | wc -l || echo 0)
-              if [ "$count" -gt 0 ]; then
-                echo "Removing EXIF: $file"
-                exiftool -all= -overwrite_original "$file"
-                git add -- "$file"
-                exif_files_changed=1
-              fi
-            fi
-          done < "$RUNNER_TEMP/changed_images.txt"
-
-          if [ "$exif_files_changed" -eq 1 ]; then
-            git commit -m "chore: auto-remove EXIF data from images" || true
-          fi
+          node "$GITHUB_WORKSPACE/auto-fix-trusted/.github/scripts/auto-fix-images.cjs" clean "$RUNNER_TEMP/changed_images.txt"
 
       - name: Process Phase 2 - Compress Oversized Images
         id: compress
@@ -150,7 +125,6 @@ jobs:
         run: |
           if [ ! -s "$RUNNER_TEMP/changed_images.txt" ]; then exit 0; fi
 
-          size_files_changed=0
           failed_files=()
           MAX_SIZE=$((1024 * 1024))
           MAX_ATTEMPTS=20
@@ -214,8 +188,6 @@ jobs:
               failed_files+=("$file")
             else
               echo "OK: $file -> $new_size bytes"
-              git add -- "$file"
-              size_files_changed=1
             fi
           done < "$RUNNER_TEMP/changed_images.txt"
 
@@ -233,13 +205,21 @@ jobs:
             exit 1
           fi
 
-          if [ "$size_files_changed" -eq 1 ]; then
-            git commit -m "chore: auto-compress oversized images" || true
+      - name: Verify metadata and commit completed fixes
+        id: verify
+        if: steps.compress.outcome != 'failure'
+        run: |
+          node "$GITHUB_WORKSPACE/auto-fix-trusted/.github/scripts/auto-fix-images.cjs" verify "$RUNNER_TEMP/changed_images.txt"
+          while IFS= read -r -d '' file; do
+            git add -- "$file"
+          done < "$RUNNER_TEMP/changed_images.txt"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-clean metadata and compress images"
           fi
 
       - name: Push Changes
         id: push
-        if: steps.compress.outcome != 'failure'
+        if: steps.compress.outcome != 'failure' && steps.verify.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PUSH_URL: ${{ steps.prhead.outputs.push_url }}
@@ -288,6 +268,12 @@ jobs:
           esac
           exit "$rc"
 
+      - name: Fail when compression did not complete
+        if: ${{ always() && steps.compress.outcome == 'failure' }}
+        run: |
+          echo "::error::Image compression failed; no changes were pushed."
+          exit 1
+
   # A bot-triggered pull_request run can require approval. This separate job
   # requests immediate feedback without granting Actions write to image processing.
   recheck:
@@ -331,6 +317,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      pull-requests: write
     steps:
       # issue_comment github.sha is the trusted default-branch commit, not PR code.
       - name: Checkout trusted automation
@@ -354,4 +341,4 @@ jobs:
           COMMENT_ID: ${{ needs.auto-fix.outputs.comment_id }}
         with:
           script: |
-            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').report({ github, context, process });
+            await require(process.env.GITHUB_WORKSPACE + '/auto-fix-trusted/.github/scripts/auto-fix.cjs').report({ github, context, core, process });

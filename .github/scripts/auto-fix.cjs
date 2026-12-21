@@ -2,19 +2,27 @@
 
 // Runtime dependencies are injected so workflow behavior is directly testable.
 async function acknowledge({ github, context, core }) {
-  await github.rest.reactions.createForIssueComment({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    comment_id: context.payload.comment.id,
-    content: "rocket"
-  });
-  const response = await github.rest.issues.createComment({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    issue_number: context.issue.number,
-    body: "自动修复工作中... (Auto-fix initiated! Processing images...)"
-  });
-  core.setOutput("comment_id", response.data.id);
+  try {
+    await github.rest.reactions.createForIssueComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      comment_id: context.payload.comment.id,
+      content: "rocket"
+    });
+  } catch {
+    core.warning('Unable to add the auto-fix acknowledgement reaction; continuing.');
+  }
+  try {
+    const response = await github.rest.issues.createComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: context.issue.number,
+      body: "自动修复工作中... (Auto-fix initiated! Processing images...)"
+    });
+    core.setOutput("comment_id", response.data.id);
+  } catch {
+    core.warning('Unable to create the auto-fix progress comment; continuing.');
+  }
 }
 
 async function resolveHead({ github, context, core }) {
@@ -81,7 +89,7 @@ async function dispatch({ github, context, core, process, setTimeout }) {
   if (requested.length !== workflows.length) core.setFailed('Not all image rechecks were requested.');
 }
 
-async function report({ github, context, process }) {
+async function report({ github, context, core, process }) {
   const compressOutcome = process.env.COMPRESS_OUTCOME;
   const pushOutcome = process.env.PUSH_OUTCOME;
   const pushReason = process.env.PUSH_REASON;
@@ -123,23 +131,31 @@ The PR branch moved while this job was running, so nothing was pushed (to avoid 
         : requests.length === 1
           ? `\n仅成功请求补跑 ${requests[0]}。(Only this recheck was requested successfully.)`
           : "\n图片已推送，但未能请求补跑；请查看 Actions 日志。(Changes pushed, but no rechecks were requested; see Actions for details.)";
-    message = "**自动修复成功 (Auto-fix completed successfully)!**\n已去除全部 EXIF (如有) 并压缩超限图片 (如有)." + recheckNote;
+    message = "**自动修复成功 (Auto-fix completed successfully)!**\n已完成元数据清理（保留方向和 ICC 色彩配置）及超限图片压缩，并通过敏感字段与大小验证。无变更时无需推送。" + recheckNote;
   }
 
-  if (Number.isSafeInteger(commentId) && commentId > 0) {
-    await github.rest.issues.updateComment({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      comment_id: parseInt(commentId, 10),
-      body: message
-    });
-  } else {
-    await github.rest.issues.createComment({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: context.issue.number,
-      body: message
-    });
+  try {
+    if (Number.isSafeInteger(commentId) && commentId > 0) {
+      await github.rest.issues.updateComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        comment_id: parseInt(commentId, 10),
+        body: message
+      });
+    } else {
+      await github.rest.issues.createComment({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        issue_number: context.issue.number,
+        body: message
+      });
+    }
+  } catch {
+    core.warning('Unable to publish the auto-fix completion comment; continuing.');
+    await core.summary
+      .addHeading('Auto-fix notification unavailable')
+      .addRaw('Image processing/recheck outcomes are shown in this workflow; the completion comment could not be published.', true)
+      .write();
   }
 }
 

@@ -1,14 +1,13 @@
 const createChecks = require('./pr-check-common.cjs');
 module.exports = async function check({ github, context, core }) {
-  const { resolveSnapshot, SHA, request, isImage, getType, Incomplete, validateSnapshot, listFiles, addItems, getImageAtHead } = createChecks({ github, core });
-  const { owner, repo } = context.repo;
+  const { resolveSnapshot, getType, Incomplete, listFiles, selectImages, addItems, getImageAtHead } = createChecks({ github, core });
   async function run() {
     const { params, pr, expectedHead } = await resolveSnapshot(context);
     if ((getType(pr.body) || 'images') !== 'images') {
       core.info('Non-image PR type; skipping image check.');
       return;
     }
-    const images = (await listFiles(params, pr, expectedHead)).filter(isImage);
+    const images = await selectImages(params, pr, await listFiles(params, pr, expectedHead));
     if (!images.length) {
       core.info('No changed images; skipping image check.');
       return;
@@ -27,7 +26,7 @@ module.exports = async function check({ github, context, core }) {
       core.setFailed(incomplete.length ? 'File size check incomplete; see the job summary.' : 'File size check failed.');
       if (failed.length) {
         addItems('图片超过 1 MiB / Images over 1 MiB', failed);
-        core.summary.addRaw('Compress these files and resubmit, or use `/auto-fix` (also strips all EXIF).', true);
+        core.summary.addRaw('Compress these files and resubmit, or use `/auto-fix` (also cleans metadata while retaining orientation/ICC).', true);
       }
       if (incomplete.length) addItems('无法读取大小 / Could not verify image sizes', incomplete);
       await core.summary.write();
