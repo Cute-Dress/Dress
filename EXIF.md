@@ -67,16 +67,23 @@
 # Windows: https://exiftool.org/
 
 # 检查单张图片
-exiftool -GPS:all -IPTC:City -IPTC:Country-PrimaryLocationName \
-  -XMP-photoshop:City -XMP-iptcCore:CreatorWorkEmail your_photo.jpg
+exiftool -config '' -G1 -Warning -Error \
+  -GPS:GPSLatitude -GPS:GPSLongitude -GPS:GPSAltitude \
+  -GPS:GPSDateStamp -GPS:GPSTimeStamp -GPS:GPSSpeed -GPS:GPSTrack -GPS:GPSImgDirection \
+  -IPTC:City -IPTC:Country-PrimaryLocationName -IPTC:Sub-location -IPTC:Province-State \
+  -XMP-photoshop:City -XMP-photoshop:Country -XMP-photoshop:State \
+  -XMP-iptcCore:CreatorWorkEmail -XMP-iptcCore:CreatorWorkTelephone \
+  -XMP-iptcCore:CreatorCity -XMP-iptcCore:CreatorCountry -XMP-iptcCore:CreatorPostalCode \
+  your_photo.jpg
 
 # 若以上命令无任何输出，说明高敏感字段均已清除。
 ```
 
-### 完整清除所有元数据
+### 清理元数据
 ```bash
-# 删除全部 EXIF/XMP/IPTC（最彻底）
-exiftool -all= -o cleaned_photo.jpg your_photo.jpg
+# 清理 EXIF/XMP/IPTC，但保留方向与 ICC 色彩配置
+exiftool -config '' -all= -tagsFromFile @ -Orientation -ICC_Profile \
+  -o cleaned_photo.jpg your_photo.jpg
 ```
 
 ---
