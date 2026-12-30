@@ -165,7 +165,7 @@ test('size: at most 1 MiB, with SHA-bound renamed path and escaped summary', asy
 });
 
 test('content: image default, checklist with CRLF, placement and exemptions', async () => {
-  assert.equal((await run('content', { files: [image('#/0xVssblt/2020-05-20/照 骗.jpg'), image('README.md'),
+  assert.equal((await run('content', { files: [image('#/0xVssblt/2020-05-20/照 骗.jpg'), image('README.md'), image('PARTIAL_CLONE.md'),
     image('.github/workflows/x.yml'), image('bad/photo.jpg', 'removed')] })).failure, undefined);
   const missing = await run('content', { files: [image('M/moe/removed.jpg', 'removed')], before: { body: '' } });
   assert.match(missing.summary, /Missing checklist[\s\S]*No changed images/);
@@ -176,9 +176,22 @@ test('content: image default, checklist with CRLF, placement and exemptions', as
 });
 
 test('content: CI changes stay in .github; docs/others only need a checklist', async () => {
-  assert.equal((await run('content', { before: { body: body('ci_wf') }, files: [image('.github/workflows/x.yml')] })).failure, undefined);
+  assert.equal((await run('content', { before: { body: body('ci_wf') }, files: [
+    image('.github/workflows/x.yml'),
+    image('.github/workflows/old.yml', 'removed'),
+    { ...image('.github/scripts/new.cjs', 'renamed'), previous_filename: '.github/scripts/old.cjs' },
+    { ...image('.github/scripts/copied.md', 'copied'), previous_filename: 'README.md' },
+  ] })).failure, undefined);
   const outside = await run('content', { before: { body: body('ci_wf') }, files: [image('.github\\bad.jpg'), image('README.md')] });
   assert.match(outside.summary, /CI changes must stay/);
+  const removedOutside = await run('content', { before: { body: body('ci_wf') }, files: [image('README.md', 'removed')] });
+  assert.equal(removedOutside.failure, 'PR content check failed.');
+  assert.match(removedOutside.summary, /CI changes must stay[\s\S]*README\.md/);
+  const renamedIntoGithub = await run('content', { before: { body: body('ci_wf') }, files: [
+    { ...image('.github/moved.md', 'renamed'), previous_filename: 'README.md' },
+  ] });
+  assert.equal(renamedIntoGithub.failure, 'PR content check failed.');
+  assert.match(renamedIntoGithub.summary, /CI changes must stay[\s\S]*README\.md/);
   for (const type of ['docs', 'others', 'typo']) {
     const result = await run('content', { before: { body: body(type) } });
     assert.deepEqual(result.calls.pages, []);
