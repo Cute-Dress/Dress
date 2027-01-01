@@ -177,6 +177,29 @@
 
 ---
 
+---
+
+### 🎇 2027年1月1日
+
+不知不觉又一年过去了<br>
+新的一年，大家也要做自己呀~
+
+<details open>
+<summary>🎉 宝宝们新年快乐！！（2 张）</summary>
+
+<br>
+
+<table>
+  <tr>
+    <td width="50%"><img src="./2027/0101%20%281%29.jpg" alt="新年快乐 1" width="100%"></td>
+    <td width="50%"><img src="./2027/0101%20%282%29.jpg" alt="新年快乐 2" width="100%"></td>
+  </tr>
+</table>
+
+</details>
+
+---
+
 <div align="center">
 
 ✨ 谢谢你来看我～ ✨
