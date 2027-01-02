@@ -4,7 +4,7 @@ module.exports = async function check({ github, context, core }) {
   const { owner, repo } = context.repo;
   const ROOT_EXEMPTIONS = new Set([
     '.gitattributes', '.gitignore', 'CONTRIBUTING.md', 'EXIF.md',
-    'GUIDE.md', 'LICENSE', 'README.md', 'Q&A.md',
+    'GUIDE.md', 'LICENSE', 'PARTIAL_CLONE.md', 'README.md', 'Q&A.md',
   ]);
 
   function misplacedFiles(files) {
@@ -51,8 +51,16 @@ module.exports = async function check({ github, context, core }) {
     if (!type || type === 'images' || type === 'ci_wf') {
       const files = await listFiles(params, pr, expectedHead);
       if (type === 'ci_wf') {
-        const outside = files.filter(f => ACTIVE.has(f.status) && f.filename !== '.github' && !f.filename.startsWith('.github/'));
-        if (outside.length) sections.push(['CI 改动须在 .github/ 内 / CI changes must stay under .github/', outside.map(f => JSON.stringify(f.filename))]);
+        const inGithub = name => name === '.github' || name.startsWith('.github/');
+        const outside = [];
+        for (const f of files) {
+          if (f.status === 'unchanged') continue;
+          if (!inGithub(f.filename)) outside.push(JSON.stringify(f.filename));
+          if (f.status === 'renamed' && typeof f.previous_filename === 'string' && f.previous_filename && !inGithub(f.previous_filename)) {
+            outside.push(JSON.stringify(f.previous_filename));
+          }
+        }
+        if (outside.length) sections.push(['CI 改动须在 .github/ 内 / CI changes must stay under .github/', outside]);
       } else {
         if (!files.some(isImage)) sections.push(['未检测到图片 / No changed images', [type
           ? 'Add a photo, or use the corresponding CI / docs / others template.'
